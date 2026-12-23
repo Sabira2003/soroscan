@@ -81,6 +81,19 @@ do {
 } while (after);
 ```
 
+### Paginator state helpers
+
+The stateful `Paginator` also provides `hasPreviousPage(): boolean`, which is `true` after page 1 has been loaded and
+the current page is later than page 1. `reset(): void` clears its current page, cursor history, and page number while
+retaining its fetcher and base parameters, so the next `nextPage()` call fetches page 1 again.
+
+On a configured `Paginator` instance:
+
+```typescript
+const canGoBack = paginator.hasPreviousPage();
+paginator.reset();
+```
+
 ### Tagged Events (SC-24)
 
 You can submit events classified by up to 4 tags to support efficient event category indexing:

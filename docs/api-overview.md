@@ -3,9 +3,22 @@
 SoroScan provides a dual-interface API to interact with indexed Soroban data. You can use our REST API for standard CRUD
 operations and our GraphQL API for complex, deeply nested queries.
 
+## API Versioning and Compatibility
+
+SoroScan maintains separate REST surfaces for different consumers. New TypeScript SDK-facing endpoints belong under
+`/v1`; dashboard-only endpoints stay under `/api/ingest`. Existing unversioned legacy routes are frozen for
+compatibility. See [ADR 0009](adrs/0009-api-versioning-v1-and-api-ingest.md) for the decision and its consequences.
+
+| Route set | Consumers | Pagination | Error format |
+|---|---|---|---|
+| `/api/ingest/*` | Dashboard and Python SDK | Where enabled, page-number DRF envelope: `count`, `next`, `previous`, `results` | Standard DRF errors, typically `detail` or field-keyed validation messages |
+| `/v1/*` | TypeScript SDK | Cursor-based `items`, `pageInfo`, and `totalCount` | New endpoints use `code`, `message`, and optional `details`; the TypeScript SDK normalizes API errors to `SoroScanError` |
+| Existing unversioned routes | Existing clients and integrations | Existing route-specific behavior | Existing route-specific behavior; frozen |
+
 ## REST API
 
-The REST API is ideal for simple integrations, managing webhooks, and retrieving specific contract details.
+The `/api/ingest/` REST API is used by the dashboard and Python SDK. The `/v1/` REST API is the TypeScript SDK-facing
+surface; pagination and error contracts for both are summarized above.
 
 ### Base URL
 

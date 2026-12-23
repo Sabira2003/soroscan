@@ -560,8 +560,7 @@ while (cursor !== null || cursor === null) {
 ### Paginator helper
 
 The `Paginator` class wraps any list method and exposes `hasNextPage()`, `nextPage()`,
-`previousPage()`, and `goToPage(n)` with automatic cursor/offset handling:
-Use the stateful `Paginator` class to auto-manage cursors:
+`previousPage()`, `goToPage(n)`, `hasPreviousPage()`, and `reset()` with automatic cursor handling:
 
 ```ts
 import { Paginator, SoroScanClient } from "@soroscan/sdk";
@@ -580,10 +579,13 @@ await paginator.goToPage(3);
 await paginator.previousPage();
 ```
 
-  const page2 = await paginator.nextPage();
-}
-const page5 = await paginator.goToPage(5);
+`hasPreviousPage(): boolean` returns `true` when the current page is later than page 1. `reset(): void` clears the
+current page, cursor history, and page number but keeps the fetcher and base parameters; the next `nextPage()` fetches
+page 1 again.
 
+```ts
+const canGoBack = paginator.hasPreviousPage();
+paginator.reset();
 ```
 
 See also [`docs/react-hooks.md`](./docs/react-hooks.md) for Apollo-integrated React hooks.

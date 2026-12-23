@@ -119,6 +119,10 @@ spec:
             - "-"
             - --error-logfile
             - "-"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
           workingDir: /app
           ports:
             - name: http
