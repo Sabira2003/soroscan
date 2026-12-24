@@ -26,9 +26,12 @@ spec:
         app: soroscan
         component: beat
     spec:
+      serviceAccountName: soroscan
+      automountServiceAccountToken: false
       containers:
         - name: beat
           image: soroscan/backend:v1.0.0  # Replace with your image registry and tag
+          imagePullPolicy: IfNotPresent
           command:
             - celery
             - -A
@@ -36,6 +39,7 @@ spec:
             - beat
             - --loglevel=info
             - --pidfile=/tmp/celerybeat.pid
+            - --schedule=/tmp/celerybeat-schedule
           workingDir: /app
           envFrom:
             - configMapRef:
@@ -51,6 +55,7 @@ spec:
               memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
             runAsUser: 1000
             capabilities:
@@ -59,10 +64,16 @@ spec:
           volumeMounts:
             - name: beat-schedule
               mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
       
       volumes:
+        - name: logs
+          emptyDir: {}
         - name: beat-schedule
           emptyDir: {}
       
       securityContext:
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault

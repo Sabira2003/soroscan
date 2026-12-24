@@ -1,6 +1,7 @@
 # TypeScript SDK
 
-The **@soroscan/sdk** is the official TypeScript/JavaScript client for SoroScan. It is designed to work in both server-side (Node.js) and client-side (Browser, React, Vite) environments.
+The **@soroscan/sdk** is the official TypeScript/JavaScript client for SoroScan. It is designed to work in both
+server-side (Node.js) and client-side (Browser, React, Vite) environments.
 
 ## Installation
 
@@ -39,6 +40,23 @@ for (const event of events.items) {
 
 ## Advanced Features
 
+### Recording a Plain Event
+
+`recordEvent` submits a single event using a 32-byte SHA-256 payload hash encoded as 64 hexadecimal characters.
+
+```typescript
+const result = await client.recordEvent({
+  contractId: "CCAAA...",
+  eventType: "transfer",
+  payloadHash: "a".repeat(64),
+});
+
+console.log(result.status, result.txHash, result.transactionStatus);
+```
+
+Invalid hashes and values outside the backend's field length limits throw `SoroScanValidationError`. A transaction
+rejected by the Soroban contract is returned with `status: "failed"` and its `error` details.
+
 ### Webhook Subscriptions
 
 ```typescript
@@ -62,6 +80,20 @@ do {
   after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
 } while (after);
 ```
+
+### Paginator state helpers
+
+The stateful `Paginator` also provides `hasPreviousPage(): boolean`, which is `true` after page 1 has been loaded and
+the current page is later than page 1. `reset(): void` clears its current page, cursor history, and page number while
+retaining its fetcher and base parameters, so the next `nextPage()` call fetches page 1 again.
+
+On a configured `Paginator` instance:
+
+```typescript
+const canGoBack = paginator.hasPreviousPage();
+paginator.reset();
+```
+
 ### Tagged Events (SC-24)
 
 You can submit events classified by up to 4 tags to support efficient event category indexing:
@@ -77,8 +109,29 @@ const response = await client.recordTaggedEvent({
 console.log(`Status: ${response.status}, tags: ${response.tags.join(", ")}`);
 ```
 
-## Features
+### Contract Statistics (SC-42)
 
+`getContractStats(contractId)` returns aggregate statistics for a tracked contract as a typed
+`ContractStats` object. The argument is the contract's **database id** (the `{id}` used by
+`GET /api/ingest/contracts/{id}/stats/`), not its Stellar address. The returned `contractId`
+field is the Stellar address reported by the API.
+
+```typescript
+import { SoroScanClient, type ContractStats } from "@soroscan/sdk";
+
+const stats: ContractStats = await client.getContractStats("42");
+
+console.log(stats.contractId);       // Stellar address
+console.log(stats.totalEvents);      // number of indexed events
+console.log(stats.uniqueEventTypes); // distinct event types
+console.log(stats.latestLedger);     // number | null
+console.log(stats.lastActivity);     // ISO date string | null
+```
+
+Errors use the standard SDK error classes: an unknown contract id throws `SoroScanNotFoundError`
+(HTTP 404), and a malformed response throws `SoroScanValidationError`.
+
+## Features
 
 - **Strict Typing**: Full TypeScript support for all request and response shapes.
 - **Zero Dependencies**: Uses native `fetch` API for a minimal footprint.
@@ -101,4 +154,5 @@ try {
 
 For more details, see the [TypeScript SDK README](https://github.com/Harbduls/soroscan/tree/main/sdk/typescript).
 
-If you want to add or maintain SDK methods, use the [SDK Development Guide](./contributing/sdk-development.md) and the comprehensive [SDK & Library Development Guide](./sdk/sdk-development-guide.md).
+If you want to add or maintain SDK methods, use the [SDK Development Guide](./contributing/sdk-development.md) and the
+comprehensive [SDK & Library Development Guide](./sdk/sdk-development-guide.md).

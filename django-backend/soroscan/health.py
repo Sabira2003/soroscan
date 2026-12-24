@@ -6,13 +6,15 @@ import requests
 import redis as redis_lib
 
 from django.db import connection
+from drf_spectacular.utils import extend_schema, inline_serializer
+from rest_framework import serializers
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from django.conf import settings
 
-from celery.exceptions import TimeoutError
 from soroscan.celery import app
+from soroscan.monitoring import check_celery_workers
 
 WORKER_HEALTH_TIMEOUT_SECONDS = 2
 PROCESS_START_TIME = time.monotonic()
@@ -37,6 +39,11 @@ def get_uptime_payload() -> dict:
     }
 
 
+@extend_schema(
+    tags=["health"],
+    summary="Liveness probe",
+    responses={200: inline_serializer("HealthResponse", fields={"status": serializers.CharField()})},
+)
 @api_view(["GET"])
 @permission_classes([AllowAny])
 @throttle_classes([])
@@ -50,6 +57,11 @@ def health_view(request):
     )
 
 
+@extend_schema(
+    tags=["health"],
+    summary="Lightweight ping",
+    responses={200: inline_serializer("PingResponse", fields={"status": serializers.CharField()})},
+)
 @api_view(["GET"])
 @permission_classes([AllowAny])
 @throttle_classes([])
@@ -61,6 +73,11 @@ def ping_view(request):
     return Response({"status": "ok"})
 
 
+@extend_schema(
+    tags=["health"],
+    summary="Readiness probe",
+    responses={200: inline_serializer("ReadinessResponse", fields={"status": serializers.CharField()})},
+)
 @api_view(["GET"])
 @permission_classes([AllowAny])
 @throttle_classes([])
@@ -172,26 +189,27 @@ def readiness_view(request):
     }, status=status_code)
 
 
+@extend_schema(
+    tags=["health"],
+    summary="Worker health probe",
+    responses={200: inline_serializer("WorkerHealthResponse", fields={"status": serializers.CharField()})},
+)
 @api_view(["GET"])
 @permission_classes([AllowAny])
 @throttle_classes([])
 def worker_health_view(request):
-    """Worker health probe - checks Celery workers are responding."""
-    try:
-        inspector = app.control.inspect(timeout=WORKER_HEALTH_TIMEOUT_SECONDS)
-        worker_status = inspector.ping()
+    """Worker health probe - checks Celery workers are responding.
 
-        if not worker_status:
-            raise Exception("no worker responded")
-
-        return Response({"status": "healthy", "workers": worker_status})
-    except TimeoutError:
-        return Response(
-            {"status": "unhealthy", "error": "worker ping timeout"},
-            status=503,
-        )
-    except Exception as exc:
-        return Response(
-            {"status": "unhealthy", "error": str(exc)},
-            status=503,
-        )
+    Delegates to :func:`soroscan.monitoring.check_celery_workers` so the
+    ping/summarize logic lives in one place. Responds ``200`` with the worker
+    map when at least one worker answered, otherwise ``503`` with a fixed
+    reason (``worker ping timeout``, ``no worker responded``, or ``worker
+    inspection failed``).
+    """
+    result = check_celery_workers(WORKER_HEALTH_TIMEOUT_SECONDS)
+    if result["status"] == "healthy":
+        return Response({"status": "healthy", "workers": result["workers"]})
+    return Response(
+        {"status": "unhealthy", "error": result["error"]},
+        status=503,
+    )

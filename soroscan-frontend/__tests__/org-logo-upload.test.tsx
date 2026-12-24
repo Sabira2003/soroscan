@@ -1,4 +1,3 @@
-import React from "react"
 import { render, screen, fireEvent, waitFor } from "@testing-library/react"
 import { OrgLogoUpload } from "@/components/ui/OrgLogoUpload"
 
@@ -80,6 +79,7 @@ describe("OrgLogoUpload", () => {
     fireEvent.change(screen.getByTestId("logo-file-input"), { target: { files: [makeFile()] } })
     ;(fr.onload as unknown as (e: unknown) => void)?.({ target: { result: fr.result } })
     await waitFor(() => expect(screen.getByTestId("crop-tool")).toBeInTheDocument())
+    expect(screen.getByAltText("Crop preview")).toHaveAttribute("src", "data:image/png;base64,FAKE")
     jest.restoreAllMocks()
   })
 

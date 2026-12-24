@@ -53,7 +53,7 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Start stellar/quickstart local network (Soroban RPC + friendbot)
         uses: stellar/quickstart@main
@@ -64,18 +64,24 @@ jobs:
           health_retries: "60"
           health_interval: "10"
 
-      - name: Install Rust 1.81 (compatible with soroban-sdk 21 WASM target)
-        uses: dtolnay/rust-toolchain@1.81.0
-        with:
-          targets: wasm32-unknown-unknown
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        # rustup reads soroban-contracts/rust-toolchain.toml (channel 1.85.0,
+        # wasm32v1-none target) and installs it; the contract build inside
+        # scripts/soroban-e2e-setup.sh runs under the same pin.
+        working-directory: ./soroban-contracts
+        run: |
+          rustup show
+          rustup target add wasm32v1-none
+          rustc --version
+          rustup target list --installed
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-soroban-e2e-rust-1.81-${{ hashFiles('soroban-contracts/soroscan_core/Cargo.lock') }}
+          key: ${{ runner.os }}-soroban-e2e-rust-toolchain-toml-${{ hashFiles('soroban-contracts/soroscan_core/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-soroban-e2e-cargo-
 
@@ -90,9 +96,9 @@ jobs:
         run: bash scripts/soroban-e2e-setup.sh
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: django-backend/requirements.txt
 

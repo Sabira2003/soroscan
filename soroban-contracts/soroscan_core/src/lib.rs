@@ -428,6 +428,10 @@ impl SoroScanCore {
         schema_version: u32,
         correlation_id: BytesN<32>,
     ) -> Result<u64, ContractError> {
+        if Self::is_paused(env.clone()) {
+            return Err(ContractError::ContractPaused);
+        }
+
         indexer.require_auth();
 
         if schema_version == 0 {
@@ -1004,6 +1008,10 @@ impl SoroScanCore {
     ) -> Result<u64, ContractError> {
         indexer.require_auth();
 
+        if Self::is_paused(env.clone()) {
+            return Err(ContractError::ContractPaused);
+        }
+
         if tags.len() > MAX_TAGS {
             return Err(ContractError::TooManyTags);
         }
@@ -1052,6 +1060,9 @@ impl SoroScanCore {
             record,
         );
 
+        // Increment recorded-event count for indexer (SC-13)
+        Self::bump_indexer_count(&env, &indexer, 1);
+
         Ok(count)
     }
 
@@ -1067,13 +1078,27 @@ impl SoroScanCore {
     ///
     /// Captures the previously installed WASM hash before
     /// `update_current_contract_wasm`. Topic is `("soroscan", "contract_upgraded")`.
-    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ContractError> {
-        let admin: Address = env
+    ///
+    /// # Arguments
+    /// * `env` - The contract environment
+    /// * `admin` - The admin address (must match stored admin)
+    /// * `new_wasm_hash` - The new WASM hash to upgrade to
+    pub fn upgrade(
+        env: Env,
+        admin: Address,
+        new_wasm_hash: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+
+        let stored_admin: Address = env
             .storage()
             .instance()
             .get(&ADMIN_KEY)
             .ok_or(ContractError::NotInitialized)?;
-        admin.require_auth();
+
+        if admin != stored_admin {
+            return Err(ContractError::Unauthorized);
+        }
 
         let old_wasm_hash = current_wasm_hash(&env);
 
@@ -1111,7 +1136,7 @@ mod tests {
     use soroban_sdk::{Env, TryFromVal, Val};
 
     fn setup_contract(env: &Env) -> (SoroScanCoreClient<'_>, Address, Address) {
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(env, &contract_id);
         let admin = Address::generate(env);
         let indexer = Address::generate(env);
@@ -1122,7 +1147,7 @@ mod tests {
     #[test]
     fn test_initialize() {
         let env = Env::default();
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1144,10 +1169,11 @@ mod tests {
 
         client.add_indexer(&admin, &indexer);
 
-        assert!(client.is_indexer(&indexer));
-
+        // Read before any other call: `events().all()` holds the latest invocation only.
         let events = env.events().all();
         assert_eq!(events.len(), 1);
+
+        assert!(client.is_indexer(&indexer));
     }
 
     #[test]
@@ -1182,6 +1208,12 @@ mod tests {
 
         let count = client.record_event(&indexer, &target_contract, &event_type, &payload_hash);
         assert_eq!(count, 1);
+
+        // record_event publishes one soroscan event. Read it before the view calls
+        // below, because `events().all()` only holds the latest invocation.
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
         assert_eq!(client.total_events(), 1);
 
         let latest = client
@@ -1190,10 +1222,6 @@ mod tests {
         assert_eq!(latest.event_type, event_type);
         assert_eq!(latest.contract_id, target_contract);
         assert_eq!(latest.payload_hash, payload_hash);
-
-        // record_event publishes a soroscan event in addition to indexer add events.
-        let events = env.events().all();
-        assert!(events.len() >= 2);
     }
 
     #[test]
@@ -1233,7 +1261,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1271,7 +1299,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1290,7 +1318,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1316,7 +1344,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1340,7 +1368,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1358,7 +1386,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1374,7 +1402,7 @@ mod tests {
     #[test]
     fn test_double_initialize() {
         let env = Env::default();
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1473,7 +1501,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -1556,7 +1584,7 @@ mod tests {
         use soroban_sdk::TryFromVal;
 
         let env = Env::default();
-        let _contract_id = env.register_contract(None, SoroScanCore);
+        let _contract_id = env.register(SoroScanCore, ());
 
         // Define complex variables of 10+ Soroban types:
         let val_bool: bool = true;
@@ -1916,6 +1944,38 @@ mod tests {
         assert!(!client.is_paused());
     }
 
+    #[test]
+    fn test_unpause_unauthorized() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, admin, _indexer) = setup_contract(&env);
+        let non_admin = Address::generate(&env);
+
+        client.pause(&admin);
+        assert!(client.is_paused());
+
+        let result = client.try_unpause(&non_admin);
+        assert_eq!(result, Err(Ok(ContractError::Unauthorized)));
+        assert!(client.is_paused());
+    }
+
+    #[test]
+    fn test_remove_indexer_unauthorized() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, admin, indexer) = setup_contract(&env);
+        let non_admin = Address::generate(&env);
+
+        client.add_indexer(&admin, &indexer);
+        assert!(client.is_indexer(&indexer));
+
+        let result = client.try_remove_indexer(&non_admin, &indexer);
+        assert_eq!(result, Err(Ok(ContractError::Unauthorized)));
+        assert!(client.is_indexer(&indexer));
+    }
+
     // ── SC-30: recent events per contract ───────────────────────────────────
 
     #[test]
@@ -2164,7 +2224,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
         let client = SoroScanCoreClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
@@ -2237,7 +2297,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let (client, _admin, _indexer) = setup_contract(&env);
+        let (client, admin, _indexer) = setup_contract(&env);
         let contract_id = client.address.clone();
 
         // Native test contracts are installed with the host's empty WASM blob.
@@ -2246,7 +2306,7 @@ mod tests {
             .deployer()
             .upload_contract_wasm(Bytes::from_slice(&env, CONTRACT_WASM_V1));
 
-        client.upgrade(&new_wasm_hash);
+        client.upgrade(&admin, &new_wasm_hash);
 
         let all_events = env.events().all();
         let (emitter, payload, topics) = find_contract_upgraded(&env, &all_events);
@@ -2270,7 +2330,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let (client, _admin, _indexer) = setup_contract(&env);
+        let (client, admin, _indexer) = setup_contract(&env);
         let contract_id = client.address.clone();
 
         let previous_wasm_hash = env
@@ -2286,7 +2346,7 @@ mod tests {
                 .set(&WASM_HASH_KEY, &previous_wasm_hash);
         });
 
-        client.upgrade(&replacement_wasm_hash);
+        client.upgrade(&admin, &replacement_wasm_hash);
 
         let all_events = env.events().all();
         let (emitter, payload, topics) = find_contract_upgraded(&env, &all_events);
@@ -2307,11 +2367,28 @@ mod tests {
     }
 
     #[test]
+    fn test_upgrade_unauthorized() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _admin, _indexer) = setup_contract(&env);
+        let non_admin = Address::generate(&env);
+
+        let new_wasm_hash = env
+            .deployer()
+            .upload_contract_wasm(Bytes::from_slice(&env, CONTRACT_WASM_V1));
+
+        // Non-admin caller should fail with Unauthorized
+        let result = client.try_upgrade(&non_admin, &new_wasm_hash);
+        assert_eq!(result, Err(Ok(ContractError::Unauthorized)));
+    }
+
+    #[test]
     fn test_emit_soroscan_event_helper_topics() {
         use soroban_sdk::{IntoVal, TryFromVal};
 
         let env = Env::default();
-        let contract_id = env.register_contract(None, SoroScanCore);
+        let contract_id = env.register(SoroScanCore, ());
 
         env.as_contract(&contract_id, || {
             emit_soroscan_event(&env, "transfer", 42u32.into_val(&env));

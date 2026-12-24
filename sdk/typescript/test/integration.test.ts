@@ -41,6 +41,10 @@ function uniqueContractId(): string {
   return `CTEST${rand.padEnd(51, "0")}`;
 }
 
+/** Tracked contract that the CI workflow seeds for the integration user. */
+const INTEGRATION_CONTRACT_ID =
+  process.env["SOROSCAN_INTEGRATION_CONTRACT_ID"] ?? "C" + "I".repeat(55);
+
 function uniqueUrl(): string {
   return `https://integration-test.example.com/webhook/${Math.random()
     .toString(36)
@@ -222,6 +226,7 @@ describe("Webhook management (live)", () => {
       webhook = await client.subscribeWebhook({
         url,
         triggers: ["event.created"],
+        contractId: INTEGRATION_CONTRACT_ID,
       });
     } catch (err) {
       if (err instanceof SoroScanError && err.statusCode === 401) {
@@ -264,12 +269,13 @@ describe("Webhook management (live)", () => {
   runIntegration("deleteWebhook() removes the webhook", async () => {
     if (!createdWebhookId) return;
     const client = makeClient();
-    await client.deleteWebhook(createdWebhookId);
+    const id = createdWebhookId;
+    await client.deleteWebhook(id);
     createdWebhookId = undefined;
 
-    await expect(
-      client.getWebhook(createdWebhookId!)
-    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(client.getWebhook(id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
   });
 });
 
@@ -281,10 +287,14 @@ describe("Error scenarios (live)", () => {
   runIntegration(
     "request to nonexistent path returns SoroScanError",
     async () => {
+      // `#request` is private, so go through the public API: an unknown id
+      // must surface as a typed SoroScanError, never a raw parse failure.
       const client = makeClient();
       await expect(
-        (client as any)["#request"]?.("GET", "/v1/this-path-does-not-exist")
-      ).rejects.toBeInstanceOf(Error);
+        client.getContract({ contractId: uniqueContractId() })
+      ).rejects.toBeInstanceOf(SoroScanError);
+      const res = await fetch(`${LIVE_BASE_URL}/v1/this-path-does-not-exist`);
+      expect(res.status).toBe(404);
     }
   );
 

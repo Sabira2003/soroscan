@@ -1,5 +1,6 @@
 export {
   SoroScanClient,
+  DEFAULT_USER_AGENT,
   // Error hierarchy — all classes exported for instanceof checks
   SoroScanError,
   SoroScanApiError,
@@ -37,6 +38,8 @@ export type {
   GetEventsResponse,
   GetEventsByContractsParams,
   GetEventsByContractsResponse,
+  RecordEventParams,
+  RecordEventResponse,
   RecordStructuredEventParams,
   RecordStructuredEventResponse,
   // Contracts
@@ -51,6 +54,8 @@ export type {
   GetContractParams,
   // SC-16: Contract health
   ContractHealth,
+  // SC-42: Contract aggregate statistics
+  ContractStats,
   // Transactions
   TransactionStatus,
   Transaction,
@@ -94,7 +99,7 @@ export type {
   SoroScanApiErrorResponse,
 } from "./types.js";
 
-export * from "./features/sc36";
-export * from "./features/sc31";
-export * from "./features/sc21";
-export * from "./features/sc20";
+export * from "./features/sc36.js";
+export * from "./features/sc31.js";
+export * from "./features/sc21.js";
+export * from "./features/sc20.js";

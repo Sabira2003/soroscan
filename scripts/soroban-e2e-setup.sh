@@ -63,11 +63,11 @@ if [ "$FUNDED" = false ]; then
   exit 1
 fi
 
-echo "[soroban-e2e] Building soroscan_core.wasm (Rust 1.81; 1.82+ enables unsupported WASM features)"
+echo "[soroban-e2e] Building soroscan_core.wasm"
 cd "${REPO_ROOT}/soroban-contracts/soroscan_core"
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
-WASM="target/wasm32-unknown-unknown/release/soroscan_core.wasm"
+WASM="target/wasm32v1-none/release/soroscan_core.wasm"
 
 echo "[soroban-e2e] Deploying contract"
 DEPLOY_OUTPUT="$(stellar contract deploy \

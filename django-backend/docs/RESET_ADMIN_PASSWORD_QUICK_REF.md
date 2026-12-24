@@ -29,14 +29,15 @@ kubectl exec -it deployment/soroscan-backend -- python manage.py reset_admin_pas
 
 ## Options
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--username` | User to reset | `admin` |
-| `--password` | New password | Prompts interactively |
+| Option       | Description   | Default               |
+| ------------ | ------------- | --------------------- |
+| `--username` | User to reset | `admin`               |
+| `--password` | New password  | Prompts interactively |
 
 ## Examples
 
 ### Local Development
+
 ```bash
 cd django-backend
 python manage.py reset_admin_password
@@ -44,11 +45,13 @@ python manage.py reset_admin_password
 ```
 
 ### CI/CD Setup
+
 ```bash
 python manage.py reset_admin_password --username testadmin --password testpass
 ```
 
 ### Docker Compose
+
 ```bash
 docker-compose exec backend python manage.py reset_admin_password --password admin123
 ```
@@ -56,7 +59,7 @@ docker-compose exec backend python manage.py reset_admin_password --password adm
 ## Error Messages
 
 | Error | Meaning | Solution |
-|-------|---------|----------|
+| ------- | --------- | ---------- |
 | `User 'X' does not exist` | User not found | Check username or create user first |
 | `Passwords do not match` | Confirmation failed | Re-enter matching passwords |
 | `Password cannot be empty` | Empty password | Provide a non-empty password |
@@ -74,11 +77,13 @@ python verify_reset_password.py
 ## Tips
 
 ✅ **DO:**
+
 - Use interactive mode for production
 - Use strong passwords
 - Test the new password immediately
 
 ❌ **DON'T:**
+
 - Put passwords in shell scripts (use interactive mode)
 - Use weak passwords
 - Share passwords in documentation
@@ -86,18 +91,21 @@ python verify_reset_password.py
 ## Troubleshooting
 
 **Command not found?**
+
 ```bash
 cd django-backend
 python manage.py reset_admin_password
 ```
 
 **User doesn't exist?**
+
 ```bash
 # Create the user first
 python manage.py createsuperuser --username admin
 ```
 
 **Still can't login?**
+
 ```bash
 # Verify the password was set
 python manage.py shell
@@ -121,5 +129,5 @@ python manage.py changepassword admin
 ## Documentation
 
 - Full docs: `RESET_ADMIN_PASSWORD.md`
-- Implementation: `RESET_ADMIN_PASSWORD_SUMMARY.md`
+- Implementation notes: `../../docs/archive/implementation-summaries/RESET_ADMIN_PASSWORD_SUMMARY.md`
 - Tests: `soroscan/ingest/tests/test_reset_admin_password.py`

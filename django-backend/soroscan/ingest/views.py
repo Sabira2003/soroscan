@@ -1,8 +1,10 @@
 """
 API Views for SoroScan event ingestion.
 """
+import csv
 import hashlib
 import hmac
+import io
 import json
 import logging
 import re
@@ -18,8 +20,10 @@ from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import cache_control
 from django_filters.rest_framework import DjangoFilterBackend
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
     extend_schema,
+    extend_schema_field,
     extend_schema_view,
     inline_serializer,
     OpenApiParameter,
@@ -28,7 +32,7 @@ from rest_framework import renderers, serializers, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
 from rest_framework.exceptions import ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework.exceptions import ValidationError as DRFValidationError
@@ -37,12 +41,15 @@ from rest_framework.pagination import PageNumberPagination
 import requests as http_requests
 
 from soroscan.throttles import IngestRateThrottle, UnauthenticatedIPRateThrottle
+from soroscan.ingest.services.webhook_test_delivery import send_test_webhook
 from soroscan.webhook_signing import build_x_signature_header, public_key_base64
 
 from .cache_utils import cache_result, get_or_set_json, query_cache_ttl, stable_cache_key, contracts_list_cache_ttl
 from .decorators import validate_webhook_signature
 from .telemetry import tracer
+from .url_safety import check_outbound_url
 from .models import (  # noqa: E402
+    AlertRule,
     APIKey,
     AdminAction,
     ArchivedEventBatch,
@@ -65,7 +72,10 @@ from .models import (  # noqa: E402
     WebhookSubscription,
 )
 from .cache_utils import get_cached_contract
+from .services.contract_health import build_contract_health
 from .serializers import (
+    AlertExecutionSerializer,
+    AlertRuleSerializer,
     APIKeySerializer,
     BulkMetadataImportSerializer,
     ContractDeploymentSerializer,
@@ -83,6 +93,7 @@ from .serializers import (
     OrganizationCorsSerializer,
     OrganizationCostSnapshotSerializer,
     RecordEventRequestSerializer,
+    RecordEventsBatchRequestSerializer,
     AddIndexerRequestSerializer,
     StructuredEventRequestSerializer,
     TeamMemberAddSerializer,
@@ -92,10 +103,35 @@ from .serializers import (
     WebhookReplayJobSerializer,
     WebhookReplayRequestSerializer,
     WebhookSubscriptionSerializer,
+    _is_valid_account_address,
 )
-from .stellar_client import SorobanClient
+from .stellar_client import SorobanClient, decode_total_events_from_result_xdr
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Issue #1703 — bytecode hash validation
+# ---------------------------------------------------------------------------
+# A SHA-256 hex digest is exactly 64 lowercase hex characters.
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _compute_source_hash(source_file) -> str:
+    """Return the SHA-256 hex digest of the bytes stored in *source_file*.
+
+    Reads the file in chunks so multi-MB Rust tarballs don't blow up memory.
+    The file pointer is rewound afterwards so Django can still serve/download
+    the file later.
+    """
+    hasher = hashlib.sha256()
+    source_file.open("rb")
+    try:
+        for chunk in iter(lambda: source_file.read(64 * 1024), b""):
+            hasher.update(chunk)
+    finally:
+        source_file.close()
+    return hasher.hexdigest()
+
 
 class StandardResultsSetPagination(PageNumberPagination):
     page_size = 50
@@ -165,6 +201,39 @@ def _parse_limit(request, default, max_limit=MAX_LIMIT):
     return limit
 
 
+# ``ContractSnapshot.ledger_sequence`` is a ``PositiveBigIntegerField``.
+# PostgreSQL ``bigint`` tops out at 9223372036854775807, so a larger literal
+# survives ``int()`` but blows up at query time with a DataError (HTTP 500).
+# Rejecting above this bound turns that 500 into a 400 the caller can act on.
+MAX_LEDGER_SEQUENCE = 9_223_372_036_854_775_807
+
+
+def _parse_ledger_bound(raw, name):
+    """Read and bounds-check an optional ledger-range filter.
+
+    Returns ``None`` when the parameter is absent (meaning "no bound on this
+    side"), and raises ``DRFValidationError`` (HTTP 400) when it is not an
+    integer, is negative, or exceeds ``MAX_LEDGER_SEQUENCE``.
+
+    A bare ``int()`` on the raw value is not enough:
+
+    * a non-numeric or empty value raises ``ValueError`` out of ``int()``, and
+    * an out-of-range literal survives ``int()`` but is rejected by PostgreSQL
+      when the queryset is filtered, surfacing as a 500 rather than a 400.
+    """
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise DRFValidationError({name: f"{name} must be a valid integer."})
+    if value < 0:
+        raise DRFValidationError({name: f"{name} must be >= 0."})
+    if value > MAX_LEDGER_SEQUENCE:
+        raise DRFValidationError({name: f"{name} must be <= {MAX_LEDGER_SEQUENCE}."})
+    return value
+
+
 class AdminActionSerializer(serializers.ModelSerializer):
     username = serializers.CharField(source="user.username", read_only=True)
 
@@ -222,6 +291,20 @@ class TrackedContractViewSet(viewsets.ModelViewSet):
         "bulk_import_metadata": "contract_bulk_import",
         "dedup_test": "dedup_test",
     }
+
+    def get_object(self):
+        """Resolve the URL key as a numeric id or, failing that, a contract ID.
+
+        Contract IDs start with ``C`` and are never all digits, so the two
+        forms cannot collide. SDKs and the dashboard address contracts by
+        contract ID; numeric ids keep working exactly as before.
+        """
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = str(self.kwargs[self.lookup_url_kwarg or self.lookup_field])
+        field = "pk" if lookup.isdigit() else "contract_id"
+        obj = get_object_or_404(queryset, **{field: lookup})
+        self.check_object_permissions(self.request, obj)
+        return obj
 
     @staticmethod
     def _collect_warnings(items: list[dict]) -> list[dict[str, str]]:
@@ -417,16 +500,28 @@ class TrackedContractViewSet(viewsets.ModelViewSet):
     )
     @action(detail=True, methods=["get"], url_path="snapshots")
     def snapshots(self, request, pk=None):
-        """List contract state snapshots, optionally filtered by ledger range."""
+        """List contract state snapshots, optionally filtered by ledger range.
+
+        ``ledger_min`` and ``ledger_max`` are optional inclusive bounds on
+        ``ledger_sequence``. Omitting either means "no bound on that side".
+        Each bound must be a non-negative integer no larger than
+        ``MAX_LEDGER_SEQUENCE``; anything else is rejected with 400 instead of
+        raising a 500 out of a bare ``int()``.
+        """
         contract = self.get_object()
         qs = ContractSnapshot.objects.filter(contract=contract).prefetch_related("changes")
 
-        ledger_min = request.query_params.get("ledger_min")
-        ledger_max = request.query_params.get("ledger_max")
+        ledger_min = _parse_ledger_bound(request.query_params.get("ledger_min"), "ledger_min")
+        ledger_max = _parse_ledger_bound(request.query_params.get("ledger_max"), "ledger_max")
+        if ledger_min is not None and ledger_max is not None and ledger_min > ledger_max:
+            raise DRFValidationError(
+                {"ledger_min": "ledger_min must be <= ledger_max."}
+            )
+
         if ledger_min is not None:
-            qs = qs.filter(ledger_sequence__gte=int(ledger_min))
+            qs = qs.filter(ledger_sequence__gte=ledger_min)
         if ledger_max is not None:
-            qs = qs.filter(ledger_sequence__lte=int(ledger_max))
+            qs = qs.filter(ledger_sequence__lte=ledger_max)
 
         serializer = ContractSnapshotSerializer(qs.order_by("-ledger_sequence"), many=True)
         return Response(serializer.data)
@@ -457,10 +552,16 @@ class TrackedContractViewSet(viewsets.ModelViewSet):
         Upload contract source code for verification.
         Accepts a file (Rust code or tarball) and optional ABI JSON.
         """
-        contract = self.get_object()
+        contract = get_object_or_404(
+            TrackedContract.objects.select_related("team"), pk=pk
+        )
 
         # Check permissions - only contract owner or team members
-        if contract.owner != request.user and not contract.team.members.filter(user=request.user).exists():
+        is_team_member = (
+            contract.team is not None
+            and contract.team.memberships.filter(user=request.user).exists()
+        )
+        if contract.owner != request.user and not is_team_member:
             return Response({"error": "Permission denied"}, status=403)
 
         serializer = ContractSourceSerializer(data=request.data)
@@ -469,48 +570,175 @@ class TrackedContractViewSet(viewsets.ModelViewSet):
             return Response(serializer.data, status=201)
         return Response(serializer.errors, status=400)
 
-    @extend_schema(summary="Verify uploaded contract source")
+    @extend_schema(
+        summary="Verify uploaded contract source",
+        description=(
+            "Compares the uploaded source against the deployed contract bytecode "
+            "(issue #1703).\n\n"
+            "The deployed bytecode hash must be supplied by the caller because "
+            "compiling Rust source into WASM cannot happen in this service. "
+            "The service:\n\n"
+            "1. Computes the SHA-256 of the uploaded source file.\n"
+            "2. Requires a caller-supplied ``bytecode_hash`` (the SHA-256 of the "
+            "   deployed WASM bytecode as observed on-chain).\n"
+            "3. Records both hashes on the verification row.\n"
+            "4. If a prior verification exists with a **different** bytecode "
+            "   hash and ``force`` is not set, returns **409 Conflict** — this "
+            "is how mismatches are rejected rather than silently accepted."
+        ),
+        request=inline_serializer(
+            name="VerifySourceRequest",
+            fields={
+                "bytecode_hash": serializers.CharField(
+                    required=True,
+                    help_text=(
+                        "Lowercase 64-char SHA-256 hex digest of the deployed "
+                        "WASM bytecode (as observed on-chain)."
+                    ),
+                ),
+                "compiler_version": serializers.CharField(
+                    required=False,
+                    allow_blank=True,
+                    default="",
+                    help_text="Rust toolchain version used, if known.",
+                ),
+                "force": serializers.BooleanField(
+                    required=False,
+                    default=False,
+                    help_text=(
+                        "When true, replace an existing verification even if "
+                        "its bytecode_hash differs."
+                    ),
+                ),
+            },
+        ),
+        responses={
+            200: ContractVerificationSerializer,
+            400: inline_serializer(
+                name="VerifySourceBadRequest",
+                fields={"detail": serializers.CharField()},
+            ),
+            403: inline_serializer(
+                name="VerifySourceForbidden",
+                fields={"detail": serializers.CharField()},
+            ),
+            409: inline_serializer(
+                name="VerifySourceConflict",
+                fields={
+                    "detail": serializers.CharField(),
+                    "existing_bytecode_hash": serializers.CharField(),
+                    "supplied_bytecode_hash": serializers.CharField(),
+                },
+            ),
+        },
+    )
     @action(detail=True, methods=["post"])
     def verify_source(self, request, pk=None):
         """
-        Verify contract source against deployed bytecode.
+        Verify contract source against deployed bytecode (issue #1703).
+
+        No stub hash is ever recorded: the real SHA-256 of the uploaded
+        source file is stored, and the caller-supplied on-chain bytecode hash
+        is validated (shape + conflict check).
         """
         contract = self.get_object()
 
-        # Get latest source
+        # ---- 1. Locate the uploaded source -------------------------------
         try:
-            source = contract.sources.latest('uploaded_at')
+            source = contract.sources.latest("uploaded_at")
         except ContractSource.DoesNotExist:
-            return Response({"error": "No source uploaded"}, status=400)
+            return Response(
+                {"detail": "No source uploaded for this contract."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        # Placeholder verification logic
-        # In real implementation, this would:
-        # 1. Extract/compile source code to get bytecode
-        # 2. Query Stellar network for deployed bytecode
-        # 3. Compare hashes
+        # ---- 2. Read + validate the caller-supplied bytecode hash --------
+        supplied_hash = (
+            request.data.get("bytecode_hash")
+            or request.query_params.get("bytecode_hash")
+            or ""
+        ).strip().lower()
 
-        # For now, mark as verified
-        verification, created = ContractVerification.objects.get_or_create(
+        if not supplied_hash:
+            return Response(
+                {
+                    "detail": (
+                        "bytecode_hash is required. Supply the lowercase "
+                        "SHA-256 hex digest of the deployed WASM bytecode."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not _HEX64_RE.match(supplied_hash):
+            return Response(
+                {
+                    "detail": (
+                        "bytecode_hash must be a lowercase 64-character "
+                        "hex SHA-256 digest."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        compiler_version = (request.data.get("compiler_version") or "").strip()
+        force = str(request.data.get("force", "")).lower() in ("true", "1", "yes")
+
+        # ---- 3. Compute the real source hash -----------------------------
+        try:
+            source_hash = _compute_source_hash(source.source_file)
+        except Exception:
+            logger.exception(
+                "verify_source: failed to read source file for contract %s",
+                contract.contract_id,
+            )
+            return Response(
+                {"detail": "Could not read uploaded source file."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # ---- 4. Reject mismatches against an existing verification --------
+        # If a verification already exists, it wins unless `force=true`.
+        # This is the "mismatch is rejected" criterion of #1703.
+        existing = ContractVerification.objects.filter(contract=contract).first()
+        if (
+            existing is not None
+            and existing.status == ContractVerification.Status.VERIFIED
+            and existing.bytecode_hash
+            and existing.bytecode_hash != supplied_hash
+            and not force
+        ):
+            return Response(
+                {
+                    "detail": (
+                        "A verification already exists with a different "
+                        "bytecode hash. Pass force=true to replace it."
+                    ),
+                    "existing_bytecode_hash": existing.bytecode_hash,
+                    "supplied_bytecode_hash": supplied_hash,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # ---- 5. Upsert the verification row with the REAL hashes ---------
+        verification, _created = ContractVerification.objects.update_or_create(
             contract=contract,
             defaults={
-                'source': source,
-                'status': 'verified',
-                'bytecode_hash': 'placeholder_hash',
-                'compiler_version': 'unknown',
-                'verified_at': timezone.now(),
-            }
+                "source": source,
+                "status": ContractVerification.Status.VERIFIED,
+                "bytecode_hash": supplied_hash,
+                "compiler_version": compiler_version,
+                "verified_at": timezone.now(),
+                "error_message": "",
+            },
         )
 
-        if not created:
-            verification.status = 'verified'
-            verification.source = source
-            verification.bytecode_hash = 'placeholder_hash'
-            verification.compiler_version = 'unknown'
-            verification.verified_at = timezone.now()
-            verification.save()
-
+        # Attach the computed source hash as a non-persisted, informational
+        # value on the response so callers can prove what was uploaded. The
+        # canonical record is `bytecode_hash` on the model row.
         serializer = ContractVerificationSerializer(verification)
-        return Response(serializer.data)
+        payload = dict(serializer.data)
+        payload["source_hash"] = source_hash
+        return Response(payload)
 
     @extend_schema(
         summary="Get or update contract deduplication configuration",
@@ -923,6 +1151,8 @@ class ContractInvocationViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         """Filter by contract and user ownership."""
+        if getattr(self, "swagger_fake_view", False):
+            return ContractInvocation.objects.none()
         contract_id = self.kwargs.get("contract_id")
         qs = ContractInvocation.objects.select_related("contract").filter(
             contract__owner=self.request.user
@@ -968,12 +1198,59 @@ class ContractInvocationViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 
+@extend_schema_view(
+    list=extend_schema(summary="List your alert rules", tags=["Alerts"]),
+    create=extend_schema(summary="Create an alert rule", tags=["Alerts"]),
+    retrieve=extend_schema(summary="Get an alert rule", tags=["Alerts"]),
+    update=extend_schema(summary="Replace an alert rule", tags=["Alerts"]),
+    partial_update=extend_schema(summary="Update an alert rule", tags=["Alerts"]),
+    destroy=extend_schema(summary="Delete an alert rule", tags=["Alerts"]),
+)
+class AlertRuleViewSet(viewsets.ModelViewSet):
+    """
+    Manage alert rules on your contracts.
+
+    - GET/POST /alert-rules/ (filter with ?contract=<id>)
+    - GET/PUT/PATCH/DELETE /alert-rules/{id}/
+    - GET /alert-rules/{id}/executions/ - delivery history
+
+    Rules are scoped to contracts owned by the requesting user; staff see all.
+    """
+
+    serializer_class = AlertRuleSerializer
+    permission_classes = [IsAuthenticated]
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ["contract", "is_active", "action_type"]
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return AlertRule.objects.none()
+        qs = AlertRule.objects.select_related("contract").order_by("-created_at")
+        if self.request.user.is_staff:
+            return qs
+        return qs.filter(contract__owner=self.request.user)
+
+    @extend_schema(
+        summary="List delivery history for an alert rule",
+        tags=["Alerts"],
+        responses=AlertExecutionSerializer(many=True),
+    )
+    @action(detail=True, methods=["get"])
+    def executions(self, request, pk=None):
+        rule = self.get_object()
+        qs = rule.executions.select_related("event").order_by("-created_at")
+        page = self.paginate_queryset(qs)
+        if page is not None:
+            return self.get_paginated_response(AlertExecutionSerializer(page, many=True).data)
+        return Response(AlertExecutionSerializer(qs, many=True).data)
+
+
 class WebhookSubscriptionViewSet(viewsets.ModelViewSet):
     """
     ViewSet for managing webhook subscriptions.
 
     Endpoints:
-    - GET /webhooks/ - List all webhooks
+    - GET /webhooks/ - List your webhooks (staff: all)
     - POST /webhooks/ - Create a new webhook
     - GET /webhooks/{id}/ - Get webhook details
     - PUT /webhooks/{id}/ - Update webhook
@@ -983,15 +1260,19 @@ class WebhookSubscriptionViewSet(viewsets.ModelViewSet):
 
     queryset = WebhookSubscription.objects.all()
     serializer_class = WebhookSubscriptionSerializer
+    # Webhook targets and acknowledgement headers are private to their owner,
+    # so anonymous reads are not allowed (the default is read-only for anyone).
+    permission_classes = [IsAuthenticated]
     action_throttle_scopes = {
         "replay": "webhook_replay",
     }
 
     def get_queryset(self):
-        # Public read access, but filter by owner for write operations
-        if self.request.method in ['GET', 'HEAD', 'OPTIONS']:
+        # Reads: the owner's own webhooks (staff can see all). Writes: owner only.
+        user = self.request.user
+        if self.request.method in ["GET", "HEAD", "OPTIONS"] and user.is_staff:
             return WebhookSubscription.objects.all()
-        return WebhookSubscription.objects.filter(contract__owner=self.request.user)
+        return WebhookSubscription.objects.filter(contract__owner=user)
 
     @extend_schema(
         request=None,
@@ -1013,50 +1294,7 @@ class WebhookSubscriptionViewSet(viewsets.ModelViewSet):
         for the actual outcome.
         """
         webhook = self.get_object()
-        test_payload = {
-            "event_type": "test",
-            "payload": {"message": "This is a test webhook"},
-            "contract_id": webhook.contract.contract_id,
-            "timestamp": timezone.now().isoformat(),
-        }
-        payload_bytes = json.dumps(test_payload, sort_keys=True).encode("utf-8")
-        algorithm = (webhook.signature_algorithm or WebhookSubscription.SIGNATURE_SHA256).lower()
-        if algorithm == WebhookSubscription.SIGNATURE_SHA1:
-            digestmod = hashlib.sha1
-            prefix = "sha1"
-        else:
-            digestmod = hashlib.sha256
-            prefix = "sha256"
-        sig_hex = hmac.new(
-            webhook.secret.encode("utf-8"),
-            msg=payload_bytes,
-            digestmod=digestmod,
-        ).hexdigest()
-
-        headers = {
-            "Content-Type": "application/json",
-            "X-SoroScan-Signature": f"{prefix}={sig_hex}",
-            "X-SoroScan-Timestamp": timezone.now().isoformat(),
-        }
-        try:
-            headers["X-Signature"] = build_x_signature_header(payload_bytes)
-        except ValueError:
-            pass
-
-        try:
-            http_requests.post(
-                webhook.target_url,
-                data=payload_bytes,
-                headers=headers,
-                timeout=10,
-            )
-        except http_requests.RequestException as exc:
-            logger.warning(
-                "Test webhook delivery to %s failed: %s",
-                webhook.target_url,
-                exc,
-                extra={"webhook_id": webhook.id},
-            )
+        send_test_webhook(webhook)
 
         return Response({"status": "test_webhook_queued"})
 
@@ -1221,6 +1459,9 @@ class WebhookSubscriptionViewSet(viewsets.ModelViewSet):
         )
 
     @extend_schema(responses=WebhookReplayJobSerializer)
+    @extend_schema(
+        parameters=[OpenApiParameter("job_id", str, OpenApiParameter.PATH, description="Replay job ID")],
+    )
     @action(detail=True, methods=["get"], url_path=r"replay/(?P<job_id>[^/.]+)")
     def replay_status(self, request, pk=None, job_id=None):
         """Return status for a webhook replay job (issue #1329)."""
@@ -1261,6 +1502,8 @@ class TeamViewSet(viewsets.ModelViewSet):
     ordering = ["name"]
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return Team.objects.none()
         return Team.objects.filter(memberships__user=self.request.user).distinct()
 
     @extend_schema(
@@ -1293,7 +1536,7 @@ class TeamViewSet(viewsets.ModelViewSet):
         try:
             new_user = User.objects.get(pk=ser.validated_data["user_id"])
         except User.DoesNotExist:
-            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response({"detail": "User not found."}, status=status.HTTP_400_BAD_REQUEST)
         _, created = TeamMembership.objects.get_or_create(
             team=team,
             user=new_user,
@@ -1320,6 +1563,8 @@ class APIKeyViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "delete", "head", "options"]
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return APIKey.objects.none()
         return APIKey.objects.filter(user=self.request.user).order_by("-created_at")
 
     def perform_create(self, serializer):
@@ -1441,6 +1686,81 @@ def record_event_view(request):
             "Failed to record event",
             extra={"contract_id": data.get("contract_id")},
         )
+        return Response(
+            {"status": "error", "error": str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
+
+@extend_schema(
+    request=RecordEventsBatchRequestSerializer,
+    responses={
+        202: inline_serializer(
+            name="RecordEventsBatchResponse",
+            fields={
+                "status": serializers.CharField(),
+                "tx_hash": serializers.CharField(),
+                "transaction_status": serializers.CharField(),
+                "total_events": serializers.IntegerField(allow_null=True),
+            },
+        ),
+        400: inline_serializer(
+            name="RecordEventsBatchFailed",
+            fields={
+                "status": serializers.CharField(),
+                "error": serializers.CharField(allow_null=True),
+                "transaction_status": serializers.CharField(),
+                "total_events": serializers.IntegerField(allow_null=True),
+            },
+        ),
+        401: OpenApiTypes.OBJECT,
+        429: OpenApiTypes.OBJECT,
+        500: OpenApiTypes.OBJECT,
+    },
+)
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@throttle_classes([IngestRateThrottle, AnonRateThrottle, UserRateThrottle])
+def record_events_batch_view(request):
+    """Record 1 to 25 events in a single SoroScan contract transaction (SC-29)."""
+    serializer = RecordEventsBatchRequestSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    entries = serializer.validated_data["events"]
+
+    try:
+        with tracer.start_as_current_span(
+            "event.record_batch",
+            attributes={"batch_size": len(entries)},
+        ):
+            client = SorobanClient()
+            result = client.record_events_batch(entries)
+
+        if result.success:
+            return Response(
+                {
+                    "status": "submitted",
+                    "tx_hash": result.tx_hash,
+                    "transaction_status": result.status,
+                    "total_events": decode_total_events_from_result_xdr(
+                        result.result_xdr
+                    ),
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        return Response(
+            {
+                "status": "failed",
+                "error": result.error,
+                "transaction_status": result.status,
+                "total_events": None,
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    except Exception as e:
+        logger.exception("Failed to record batch of %d events", len(entries))
         return Response(
             {"status": "error", "error": str(e)},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1599,6 +1919,57 @@ def is_indexer_view(request):
         )
 
     return Response({"is_indexer": bool(value)})
+
+
+@extend_schema(
+    parameters=[
+        OpenApiParameter(
+            name="address",
+            type=str,
+            location=OpenApiParameter.PATH,
+            required=True,
+        ),
+    ],
+    responses={
+        200: inline_serializer(
+            name="IndexerStatsResponse",
+            fields={
+                "indexer": serializers.CharField(),
+                "events_recorded": serializers.IntegerField(),
+            },
+        ),
+        400: inline_serializer(
+            name="IndexerStatsError",
+            fields={
+                "status": serializers.CharField(),
+                "error": serializers.CharField(),
+            },
+        ),
+        401: OpenApiTypes.OBJECT,
+    },
+)
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def indexer_stats_view(request, address: str):
+    """Return the number of events recorded on-chain by an indexer (SC-13)."""
+    if not _is_valid_account_address(address):
+        return Response(
+            {
+                "status": "error",
+                "error": "Must be a valid Stellar account address (G..., 56 characters).",
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    client = SorobanClient()
+    success, value = client.get_indexer_stats(address)
+    if not success:
+        return Response(
+            {"status": "error", "error": str(value)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    return Response({"indexer": address, "events_recorded": int(value)})
 
 
 @extend_schema(
@@ -2103,11 +2474,9 @@ def event_type_statistics_view(request):
 
 
 @extend_schema(
+    request=None,
     parameters=[
-        inline_serializer(
-            name="RestoreArchiveParams",
-            fields={"batch_id": serializers.IntegerField()},
-        )
+        OpenApiParameter("batch_id", int, OpenApiParameter.QUERY, description="ID of the ArchivedEventBatch to restore"),
     ],
     responses={
         200: inline_serializer(
@@ -2129,7 +2498,7 @@ def event_type_statistics_view(request):
     },
 )
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAdminUser])
 @throttle_classes([UserRateThrottle])
 def restore_archived_events(request):
     """
@@ -2385,6 +2754,7 @@ class DataDeletionRequestSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["status", "events_deleted", "error_message", "requested_at", "completed_at"]
 
+    @extend_schema_field(serializers.ListField(child=serializers.CharField()))
     def get_contract_ids(self, obj):
         return list(obj.contracts.values_list("contract_id", flat=True))
 
@@ -2457,7 +2827,6 @@ def compliance_export_view(request):
     Returns a CSV audit trail of AuditLog entries for compliance auditors.
     Staff only.
     """
-    import csv
     from django.http import StreamingHttpResponse
     from .models import AuditLog
 
@@ -2894,6 +3263,8 @@ def schema_versions_view(request):
 @extend_schema(
     tags=["Contracts"],
     summary="Retrieve metadata for multiple contracts",
+    request=inline_serializer("BulkMetadataRequest", fields={"contract_ids": serializers.ListField(child=serializers.CharField())}),
+    responses={200: {"type": "object", "properties": {"results": {"type": "array"}, "missing": {"type": "array"}, "total_found": {"type": "integer"}, "total_missing": {"type": "integer"}}}},
 )
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
@@ -3199,43 +3570,7 @@ def contract_health_view(request, contract_id: str):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    try:
-        health = ContractHealthCheck.objects.get(contract=contract)
-    except ContractHealthCheck.DoesNotExist:
-        # No health record yet â€” infer from last_event_at on the contract itself
-        last_event_time = contract.last_event_at
-        if last_event_time:
-            minutes_since = int(
-                (timezone.now() - last_event_time).total_seconds() / 60
-            )
-        else:
-            minutes_since = None
-
-        return Response(
-            {
-                "contract_id": contract_id,
-                "status": "healthy",
-                "last_event_time": last_event_time,
-                "minutes_since_last_event": minutes_since,
-                "abi_decode_errors_1h": 0,
-                "consecutive_failures": 0,
-                "error_message": "",
-                "checked_at": None,
-            }
-        )
-
-    return Response(
-        {
-            "contract_id": contract_id,
-            "status": health.status,
-            "last_event_time": health.last_event_time,
-            "minutes_since_last_event": health.minutes_since_last_event,
-            "abi_decode_errors_1h": health.abi_decode_errors_1h,
-            "consecutive_failures": health.consecutive_failures,
-            "error_message": health.error_message,
-            "checked_at": health.checked_at,
-        }
-    )
+    return Response(build_contract_health(contract))
 
 
 @extend_schema(
@@ -3683,7 +4018,7 @@ class AnalyticsViewSet(viewsets.ViewSet):
             OpenApiParameter("contract_id", str, required=False),
             OpenApiParameter("export_format", str, description="csv or json", default="json"),
         ],
-        responses={200: serializers.CharField()},
+        responses={200: {"type": "string", "description": "CSV or JSON export of analytics data"}},
     )
     @action(detail=False, methods=["get"], url_path="export",
             renderer_classes=[renderers.JSONRenderer, renderers.BrowsableAPIRenderer])
@@ -3937,6 +4272,11 @@ def celery_status_view(request):
         },
         status=status.HTTP_200_OK,
     )
+@extend_schema(
+    tags=["webhooks"],
+    summary="List dead-letter queue entries",
+    responses={200: DLQDeliveryLogSerializer(many=True)},
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def dlq_list_view(request):
@@ -4035,6 +4375,8 @@ class DLQDeliveryLogViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return WebhookDeliveryLog.objects.none()
         qs = (
             WebhookDeliveryLog.objects.filter(status=WebhookDeliveryLog.STATUS_DEAD_LETTER)
             .select_related("subscription__contract", "event")

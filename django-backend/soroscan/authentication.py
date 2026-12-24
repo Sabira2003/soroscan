@@ -1,7 +1,9 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.backends import ModelBackend
 from django.db.models import Q
+from drf_spectacular.extensions import OpenApiAuthenticationExtension
 from rest_framework import authentication, exceptions
+from rest_framework_simplejwt.authentication import JWTAuthentication
 from soroscan.ingest.models import APIKey
 
 
@@ -33,29 +35,63 @@ class EmailOrUsernameModelBackend(ModelBackend):
         return None
 
 
-class APIKeyAuthentication(authentication.BaseAuthentication):
+def looks_like_jwt(token: str) -> bool:
+    """JWTs are three dot-separated segments; SoroScan API keys contain no dots."""
+    return token.count(".") == 2
+
+
+def extract_api_key(authorization_header: str) -> str | None:
+    """Return the API key carried by an ``Authorization`` header, if any.
+
+    Accepted forms:
+
+    * ``ApiKey <key>``  (the original scheme)
+    * ``Bearer <key>``  (what the official SDKs send), when the value is not a JWT
+
+    Query-string keys are deliberately not accepted: they end up in access logs.
     """
-    Simple API key based authentication.
+    parts = (authorization_header or "").split(None, 1)
+    if len(parts) != 2:
+        return None
+    scheme, token = parts[0].lower(), parts[1].strip()
+    if not token:
+        return None
+    if scheme == "apikey":
+        return token
+    if scheme == "bearer" and not looks_like_jwt(token):
+        return token
+    return None
 
-    Clients should authenticate by passing the token key in the "Authorization"
-    HTTP header, prepended with the string "ApiKey ".  For example:
 
-        Authorization: ApiKey 401f7ac837da42b97f613d789819ff93537bee6a
+class BearerJWTAuthentication(JWTAuthentication):
+    """JWT authentication that ignores ``Bearer`` values that are not JWTs.
 
-    Alternatively, the key can be passed as a query parameter "api_key".
+    The stock class rejects any invalid bearer token with 401, which would stop
+    a ``Bearer <api-key>`` request from ever reaching ``APIKeyAuthentication``.
     """
 
     def authenticate(self, request):
-        auth = request.META.get("HTTP_AUTHORIZATION", "")
-        key_str = None
+        header = self.get_header(request)
+        raw_token = self.get_raw_token(header) if header else None
+        if raw_token is None or not looks_like_jwt(raw_token.decode("utf-8", "ignore")):
+            return None
+        return super().authenticate(request)
 
-        if auth.lower().startswith("apikey "):
-            key_str = auth[7:].strip()
 
-        if not key_str:
-            # Also support query parameter for convenience (e.g. for streaming)
-            key_str = request.query_params.get("api_key")
+class APIKeyAuthentication(authentication.BaseAuthentication):
+    """
+    API key based authentication.
 
+    Pass the key in the ``Authorization`` header, either as
+
+        Authorization: ApiKey 401f7ac837da42b97f613d789819ff93537bee6a
+        Authorization: Bearer 401f7ac837da42b97f613d789819ff93537bee6a
+
+    A key that does not exist or is revoked is a ``401``.
+    """
+
+    def authenticate(self, request):
+        key_str = extract_api_key(request.META.get("HTTP_AUTHORIZATION", ""))
         if not key_str:
             return None
 
@@ -70,3 +106,34 @@ class APIKeyAuthentication(authentication.BaseAuthentication):
 
     def authenticate_header(self, request):
         return 'ApiKey realm="api"'
+
+
+class BearerJWTAuthenticationScheme(OpenApiAuthenticationExtension):
+    """Register BearerJWTAuthentication with drf-spectacular as a Bearer/JWT scheme."""
+    target_class = "soroscan.authentication.BearerJWTAuthentication"
+    name = "jwtAuth"
+
+    def get_security_definition(self, auto_schema):
+        return {
+            "type": "http",
+            "scheme": "bearer",
+            "bearerFormat": "JWT",
+        }
+
+
+class APIKeyAuthenticationScheme(OpenApiAuthenticationExtension):
+    """Register APIKeyAuthentication with drf-spectacular as an ApiKey scheme."""
+    target_class = "soroscan.authentication.APIKeyAuthentication"
+    name = "apiKeyAuth"
+
+    def get_security_definition(self, auto_schema):
+        return {
+            "type": "apiKey",
+            "in": "header",
+            "name": "Authorization",
+            "description": (
+                "API key authentication. "
+                "Pass the key as ``Authorization: ApiKey <key>`` "
+                "or ``Authorization: Bearer <key>``."
+            ),
+        }

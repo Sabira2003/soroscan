@@ -5,18 +5,28 @@
 #
 # Triggers
 # --------
-# - Every push/PR to main or dev (full matrix)
-# - Manual dispatch with configurable parameters
+# - Push/PR to main or dev touching sdk/**, django-backend/**, or .github/workflows/**
+# - Manual dispatch with configurable parameters:
+#     gh workflow run "SDK Integration Tests" --ref <branch-name>
 #
-# Skip logic
-# ----------
-# Individual SDK tests are guarded by their own skip conditions
-# (SOROSCAN_INTEGRATION_TEST_URL unset → all tests skip).  The workflow
-# sets this variable, so tests run in CI but remain skippable locally.
+# Skip logic & required check (Issue #2219)
+# -----------------------------------------
+# The `changes` job sets `integration=true` only when SDK or backend code files
+# change (or on workflow_dispatch). The `status` job ("SDK integration status")
+# is the single job to mark as required in branch protection:
+# - When `integration != 'true'` (e.g. workflow-only PRs), it exits 0 while
+#   explicitly printing `skipped: no SDK or backend changes`, emitting a notice,
+#   and writing a job summary with the manual dispatch command.
+# - When `integration == 'true'`, it fails if `backend` or any enabled SDK job
+#   failed, was cancelled, or was unexpectedly skipped.
+#
+# Individual SDK tests are also guarded by their own skip conditions
+# (SOROSCAN_INTEGRATION_TEST_URL unset → all tests skip). The workflow sets
+# this variable, so tests run in CI but remain skippable locally.
 #
 # Matrix strategy
 # ---------------
-# Both SDKs share the same live backend.  They run in parallel to shorten
+# Both SDKs share the same live backend. They run in parallel to shorten
 # total CI wall-clock time.
 
 name: SDK Integration Tests
@@ -27,13 +37,13 @@ on:
     paths:
       - "sdk/**"
       - "django-backend/**"
-      - ".github/workflows/sdk-integration-tests.yml"
+      - ".github/workflows/**"
   pull_request:
     branches: [main, dev]
     paths:
       - "sdk/**"
       - "django-backend/**"
-      - ".github/workflows/sdk-integration-tests.yml"
+      - ".github/workflows/**"
   workflow_dispatch:
     inputs:
       python_sdk:
@@ -54,12 +64,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect SDK code changes
+    runs-on: ubuntu-latest
+    outputs:
+      integration: ${{ steps.filter.outputs.integration }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "integration=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_SHA="$BEFORE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            BASE_SHA="$PR_BASE_SHA"
+          fi
+
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
+            echo "integration=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files=$(git diff --name-only "$BASE_SHA" "$CURRENT_SHA")
+          if printf '%s\n' "$changed_files" | grep -Eq \
+            '^(sdk/python/.*\.(py|pyi)|sdk/python/(pyproject\.toml|requirements[^/]*\.txt)|sdk/typescript/(src|test)/.*\.(ts|tsx)|sdk/typescript/(package(-lock)?\.json|tsconfig[^/]*\.json|vitest\.config\.ts)|django-backend/.*\.(py|pyi|toml|txt|cfg|ini|yaml|yml|json))'; then
+            echo "integration=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "integration=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # ──────────────────────────────────────────────────────────────────────────
   # Start the Django backend and wait for it to be healthy
   # ──────────────────────────────────────────────────────────────────────────
   backend:
     name: Launch test backend
     runs-on: ubuntu-latest
+    needs: changes
+    if: ${{ needs.changes.outputs.integration == 'true' }}
     outputs:
       base-url: http://localhost:8000
     services:
@@ -86,12 +138,12 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: "pip"
           cache-dependency-path: "django-backend/requirements.txt"
 
@@ -138,6 +190,11 @@ jobs:
           u.set_password('testpassword123!')
           u.save()
           ak, _ = APIKey.objects.get_or_create(user=u, name='sdk-test', defaults={'tier': APIKey.Tier.ENTERPRISE})
+          from soroscan.ingest.models import TrackedContract
+          TrackedContract.objects.get_or_create(
+              contract_id='C' + 'I' * 55,
+              defaults={'name': 'sdk-integration-contract', 'owner': u},
+          )
           print('API_KEY_TOKEN=' + ak.key)
           ")
           API_KEY=$(echo "$RAW_OUTPUT" | grep 'API_KEY_TOKEN=' | cut -d= -f2)
@@ -173,7 +230,7 @@ jobs:
           exit 1
 
       # The outputs are available to dependent jobs through the GitHub Actions
-      # context.  We cannot export step-scoped env vars across jobs directly,
+      # context. We cannot export step-scoped env vars across jobs directly,
       # so we rely on the well-known localhost port (8000) and pass the API
       # key through job outputs.
       - name: Export API key to job output
@@ -186,8 +243,8 @@ jobs:
   python-sdk-integration:
     name: Python SDK integration
     runs-on: ubuntu-latest
-    needs: backend
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.python_sdk }}
+    needs: [backend, changes]
+    if: ${{ needs.changes.outputs.integration == 'true' && (github.event_name != 'workflow_dispatch' || inputs.python_sdk) }}
     services:
       postgres:
         image: postgres:15
@@ -212,12 +269,12 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: "pip"
           cache-dependency-path: "django-backend/requirements.txt"
 
@@ -246,6 +303,11 @@ jobs:
           u.set_password('testpassword123!')
           u.save()
           ak, _ = APIKey.objects.get_or_create(user=u, name='sdk-test', defaults={'tier': APIKey.Tier.ENTERPRISE})
+          from soroscan.ingest.models import TrackedContract
+          TrackedContract.objects.get_or_create(
+              contract_id='C' + 'I' * 55,
+              defaults={'name': 'sdk-integration-contract', 'owner': u},
+          )
           print('API_KEY_TOKEN=' + ak.key)
           ")
           API_KEY=$(echo "$RAW_OUTPUT" | grep 'API_KEY_TOKEN=' | cut -d= -f2)
@@ -259,7 +321,7 @@ jobs:
 
       - name: Install Python SDK
         working-directory: sdk/python
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev]" pytest-timeout
 
       - name: Run Python SDK integration tests
         working-directory: sdk/python
@@ -274,7 +336,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: python-sdk-integration-results
           path: sdk/python/.pytest_cache/
@@ -286,8 +348,8 @@ jobs:
   typescript-sdk-integration:
     name: TypeScript SDK integration
     runs-on: ubuntu-latest
-    needs: backend
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.typescript_sdk }}
+    needs: [backend, changes]
+    if: ${{ needs.changes.outputs.integration == 'true' && (github.event_name != 'workflow_dispatch' || inputs.typescript_sdk) }}
     services:
       postgres:
         image: postgres:15
@@ -312,12 +374,12 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python (for backend)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: "pip"
           cache-dependency-path: "django-backend/requirements.txt"
 
@@ -346,6 +408,11 @@ jobs:
           u.set_password('testpassword123!')
           u.save()
           ak, _ = APIKey.objects.get_or_create(user=u, name='sdk-test', defaults={'tier': APIKey.Tier.ENTERPRISE})
+          from soroscan.ingest.models import TrackedContract
+          TrackedContract.objects.get_or_create(
+              contract_id='C' + 'I' * 55,
+              defaults={'name': 'sdk-integration-contract', 'owner': u},
+          )
           print('API_KEY_TOKEN=' + ak.key)
           ")
           API_KEY=$(echo "$RAW_OUTPUT" | grep 'API_KEY_TOKEN=' | cut -d= -f2)
@@ -358,15 +425,15 @@ jobs:
           done
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: sdk/typescript/package-lock.json
 
       - name: Install TypeScript SDK dependencies
         working-directory: sdk/typescript
-        run: npm ci
+        run: npm install
 
       - name: Run TypeScript SDK integration tests
         working-directory: sdk/typescript
@@ -377,8 +444,89 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: typescript-sdk-integration-results
           path: sdk/typescript/test-results/
           retention-days: 7
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Required status check aggregator (Issue #2219)
+  # ──────────────────────────────────────────────────────────────────────────
+  status:
+    name: SDK integration status
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, backend, python-sdk-integration, typescript-sdk-integration]
+    if: ${{ always() && !cancelled() }}
+    steps:
+      - name: Report SDK integration test outcome
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          INTEGRATION_NEEDED: ${{ needs.changes.outputs.integration }}
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          PYTHON_RESULT: ${{ needs.python-sdk-integration.result }}
+          TYPESCRIPT_RESULT: ${{ needs.typescript-sdk-integration.result }}
+          RUN_PYTHON_INPUT: ${{ inputs.python_sdk }}
+          RUN_TYPESCRIPT_INPUT: ${{ inputs.typescript_sdk }}
+        run: |
+          set -euo pipefail
+
+          echo "event=$EVENT_NAME changes=$CHANGES_RESULT integration=$INTEGRATION_NEEDED"
+          echo "backend=$BACKEND_RESULT python=$PYTHON_RESULT typescript=$TYPESCRIPT_RESULT"
+
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            echo "::error::Detect SDK code changes job did not succeed (result=$CHANGES_RESULT)."
+            exit 1
+          fi
+
+          if [[ "$INTEGRATION_NEEDED" != "true" ]]; then
+            echo "skipped: no SDK or backend changes"
+            echo "::notice title=SDK Integration Tests::skipped: no SDK or backend changes. Run manually with: gh workflow run \"SDK Integration Tests\""
+            {
+              echo "### SDK Integration Tests: skipped"
+              echo ""
+              echo "skipped: no SDK or backend changes"
+              echo ""
+              echo "No integration tests ran for this change; this result is **not** a full test pass."
+              echo ""
+              echo "To run the full suite manually against a branch:"
+              echo ""
+              echo '```bash'
+              echo 'gh workflow run "SDK Integration Tests" --ref <branch-name>'
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          failed=0
+
+          check_required_job() {
+            local job_name="$1"
+            local job_result="$2"
+            if [[ "$job_result" != "success" ]]; then
+              echo "::error::$job_name did not succeed (result=$job_result) when integration tests were required."
+              failed=1
+            fi
+          }
+
+          check_required_job "backend" "$BACKEND_RESULT"
+
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$RUN_PYTHON_INPUT" == "true" ]]; then
+            check_required_job "python-sdk-integration" "$PYTHON_RESULT"
+          elif [[ "$PYTHON_RESULT" != "skipped" ]]; then
+            check_required_job "python-sdk-integration" "$PYTHON_RESULT"
+          fi
+
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$RUN_TYPESCRIPT_INPUT" == "true" ]]; then
+            check_required_job "typescript-sdk-integration" "$TYPESCRIPT_RESULT"
+          elif [[ "$TYPESCRIPT_RESULT" != "skipped" ]]; then
+            check_required_job "typescript-sdk-integration" "$TYPESCRIPT_RESULT"
+          fi
+
+          if [[ "$failed" -ne 0 ]]; then
+            exit 1
+          fi
+
+          echo "All required SDK integration jobs succeeded."

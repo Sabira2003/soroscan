@@ -21,6 +21,9 @@ from stellar_sdk.xdr import (
     SCBytes,
     SCAddress,
     SCAddressType,
+    SCMap,
+    SCMapEntry,
+    SCVec,
     Hash,
     ContractExecutableType,
 )
@@ -218,6 +221,19 @@ def _decode_complex_scval(sc_val: SCVal) -> Any:
         return {"xdr": sc_val.to_xdr(), "type": str(sc_type)}
 
 
+def decode_total_events_from_result_xdr(result_xdr: Optional[str]) -> Optional[int]:
+    """Decode a ``u64`` total event count from base64 SCVal XDR, or return ``None``."""
+    if not result_xdr:
+        return None
+    try:
+        sc_val = stellar_xdr.SCVal.from_xdr(result_xdr)
+    except Exception:
+        return None
+    if sc_val.type != SCValType.SCV_U64:
+        return None
+    return int(sc_val.u64.uint64)
+
+
 @dataclass
 class TransactionResult:
     """Result of a Soroban transaction."""
@@ -328,6 +344,9 @@ class RateLimiter:
                 sleep_time = (1 - self.tokens) / self.rate
                 time.sleep(sleep_time)
                 self.tokens = 0
+                # The slept interval paid for the token just consumed; without
+                # this the next call would refill it a second time (2x rate).
+                self.last_update = time.time()
             else:
                 self.tokens -= 1
 
@@ -384,8 +403,12 @@ class SorobanClient:
                 account_id=keypair.xdr_account_id(),
             )
         elif address.startswith("C"):
-            # Contract address
-            contract_hash = Hash(bytes.fromhex(address[1:]))  # Strip 'C' prefix
+            # Contract address: support StrKey (56-char base32) and legacy hex (C + 64 hex chars)
+            if len(address) == 56:
+                from stellar_sdk import StrKey
+                contract_hash = Hash(StrKey.decode_contract(address))
+            else:
+                contract_hash = Hash(bytes.fromhex(address[1:]))  # Strip 'C' prefix
             sc_address = SCAddress(
                 type=SCAddressType.SC_ADDRESS_TYPE_CONTRACT,
                 contract_id=contract_hash,
@@ -643,6 +666,163 @@ class SorobanClient:
             function_name="get_admin",
             parameters=[],
         )
+
+    def get_indexer_stats(self, indexer_address: str) -> tuple[bool, Any]:
+        """Query how many events an indexer has recorded on the contract (SC-13).
+
+        Executes a read-only simulation of ``events_recorded_by(indexer)``.
+        The result is cached in Redis for 60 seconds.
+
+        Args:
+            indexer_address: Stellar account address (``G...``) of the indexer.
+
+        Returns:
+            A ``(success, value)`` tuple.  When *success* is ``True``, *value*
+            is an ``int`` count (``0`` if the indexer has recorded no events).
+            When *success* is ``False``, *value* is an error description string.
+        """
+        try:
+            address_sc_val = self._address_to_sc_val(indexer_address)
+        except Exception as exc:
+            return False, str(exc)
+
+        success, value = self._simulate_contract_read(
+            function_name="events_recorded_by",
+            parameters=[address_sc_val],
+        )
+        if not success:
+            return False, str(value)
+
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False, f"Expected integer from events_recorded_by, got {type(value).__name__}"
+
+        return True, value
+
+    def is_paused(self) -> tuple[bool, Any]:
+        """Query whether event recording is currently paused on the contract (SC-28).
+
+        Executes a read-only simulation of the ``is_paused`` contract function.
+        The result is cached in Redis for 60 seconds.
+
+        Returns:
+            A ``(success, value)`` tuple.  When *success* is ``True``, *value*
+            is a ``bool`` indicating whether recording is paused.  When
+            *success* is ``False``, *value* is an error description string.
+        """
+        return self._simulate_contract_read(
+            function_name="is_paused",
+            parameters=[],
+        )
+
+    def get_contract_status(self) -> tuple[bool, Any]:
+        """Query the core contract's pause flag, admin, and total event count (SC-28).
+
+        Each underlying read goes through :meth:`_simulate_contract_read`, so
+        successful results are cached in Redis for 60 seconds (and
+        ``total_events`` shares the cache key with :meth:`get_total_events`).
+
+        Returns:
+            A ``(success, value)`` tuple.  When *success* is ``True``, *value*
+            is ``{"paused": bool, "admin": str | None, "total_events": int}``.
+            When *success* is ``False``, *value* is an error description string.
+        """
+        paused_ok, paused = self.is_paused()
+        if not paused_ok:
+            return False, str(paused)
+
+        admin_ok, admin = self.get_admin()
+        if not admin_ok:
+            return False, str(admin)
+
+        total_ok, total = self._simulate_contract_read(
+            function_name="total_events",
+            parameters=[],
+        )
+        if not total_ok:
+            return False, str(total)
+
+        if isinstance(total, bool) or not isinstance(total, int):
+            return False, f"Expected integer from total_events, got {type(total).__name__}"
+
+        return True, {
+            "paused": bool(paused),
+            "admin": admin,
+            "total_events": total,
+        }
+
+    def _event_entry_to_sc_val(self, entry: dict[str, Any]) -> SCVal:
+        """Encode a single ``EventEntry`` struct as a Soroban ``SCV_MAP``.
+
+        Soroban encodes ``#[contracttype]`` structs as maps with symbol keys
+        sorted alphabetically: ``contract_id``, ``event_type``, ``payload_hash``.
+        """
+        payload_hash_bytes = bytes.fromhex(entry["payload_hash"])
+        if len(payload_hash_bytes) != 32:
+            raise ValueError("Payload hash must be 32 bytes")
+
+        map_entries = [
+            SCMapEntry(
+                key=self._symbol_to_sc_val("contract_id"),
+                val=self._address_to_sc_val(entry["contract_id"]),
+            ),
+            SCMapEntry(
+                key=self._symbol_to_sc_val("event_type"),
+                val=self._symbol_to_sc_val(entry["event_type"]),
+            ),
+            SCMapEntry(
+                key=self._symbol_to_sc_val("payload_hash"),
+                val=self._bytes_to_sc_val(payload_hash_bytes),
+            ),
+        ]
+        return SCVal(type=SCValType.SCV_MAP, map=SCMap(map_entries))
+
+    def record_events_batch(self, entries: list[dict[str, Any]]) -> TransactionResult:
+        """Submit a ``record_events_batch`` transaction to the SoroScan contract (SC-29).
+
+        Args:
+            entries: List of 1 to 25 dicts with ``contract_id``, ``event_type``,
+                and ``payload_hash`` (64-character hex string).
+
+        Returns:
+            A :class:`TransactionResult` matching :meth:`record_event`.
+        """
+        if not self.keypair:
+            return TransactionResult(
+                success=False,
+                tx_hash="",
+                status="error",
+                error="No keypair configured",
+            )
+
+        if not entries or len(entries) > 25:
+            return TransactionResult(
+                success=False,
+                tx_hash="",
+                status="error",
+                error="Batch size must be between 1 and 25 events",
+            )
+
+        try:
+            events_vec = SCVal(
+                type=SCValType.SCV_VEC,
+                vec=SCVec([self._event_entry_to_sc_val(entry) for entry in entries]),
+            )
+            return self._submit_contract_transaction(
+                function_name="record_events_batch",
+                parameters=[
+                    self._address_to_sc_val(self.keypair.public_key),  # indexer
+                    events_vec,  # events: Vec<EventEntry>
+                ],
+                signer=self.keypair,
+            )
+        except Exception as exc:
+            logger.exception("Failed to record batch of %d events", len(entries))
+            return TransactionResult(
+                success=False,
+                tx_hash="",
+                status="error",
+                error=str(exc),
+            )
 
     def record_event(
         self,
@@ -966,28 +1146,39 @@ class SorobanClient:
         """
         try:
             # Extract source account
-            caller = getattr(tx_response, "source_account", "")
+            caller = _get_attr_or_key(tx_response, "source_account") or ""
             if not caller:
                 raise ValueError("No source account in transaction")
 
             # Extract ledger sequence
-            ledger_sequence = getattr(tx_response, "ledger", 0)
+            ledger_sequence = _get_attr_or_key(tx_response, "ledger") or 0
 
             # Extract contract and function from transaction envelope
             # The transaction response contains the envelope with operations
-            envelope = getattr(tx_response, "envelope_xdr", None)
+            envelope = _get_attr_or_key(tx_response, "envelope_xdr")
             if not envelope:
                 raise ValueError("No envelope in transaction response")
 
-            # For now, we'll extract basic info from the response
-            # In a real implementation, we'd parse the XDR envelope
-            # This is a simplified version that assumes the response has these fields
-            contract = ""
-            function_name = ""
-            parameters = {}
+            # RPC adapters that provide a decoded operation expose these
+            # fields directly; the envelope remains the validity check.
+            contract = (
+                _get_attr_or_key(tx_response, "contract_id")
+                or _get_attr_or_key(tx_response, "contract")
+                or ""
+            )
+            function_name = (
+                _get_attr_or_key(tx_response, "function_name")
+                or _get_attr_or_key(tx_response, "function")
+                or ""
+            )
+            parameters = (
+                _get_attr_or_key(tx_response, "parameters")
+                or _get_attr_or_key(tx_response, "args")
+                or {}
+            )
 
             # Try to extract from result_xdr if available
-            result_xdr = getattr(tx_response, "result_xdr", None)
+            result_xdr = _get_attr_or_key(tx_response, "result_xdr")
 
             # Store result as XDR-encoded dict
             result = None
@@ -1055,7 +1246,7 @@ class SorobanClient:
                 tx_hash,
             )
 
-            if not tx_response or getattr(tx_response, "status", None) == "NOT_FOUND":
+            if not tx_response or _get_attr_or_key(tx_response, "status") == "NOT_FOUND":
                 return InvocationData(
                     caller="",
                     contract="",

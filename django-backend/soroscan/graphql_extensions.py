@@ -284,12 +284,21 @@ class GraphQLRateLimitExtension(SchemaExtension):
             yield
             return
 
-        request = execution_context.context.get("request")
+        ctx = execution_context.context
+        # Context may be dict-like (Strawberry Django) or a plain object
+        # exposing ``.request`` (tests, custom views).
+        request = ctx.get("request") if hasattr(ctx, "get") else getattr(ctx, "request", None)
         if not request:
             yield
             return
 
-        client_ip = request.META.get("REMOTE_ADDR")
+        if hasattr(request, "META"):
+            client_ip = request.META.get("REMOTE_ADDR")
+        else:
+            # ASGI requests: use the peer address. X-Forwarded-For is supplied
+            # by the client, so trusting it would let callers evade the limit.
+            client = getattr(request, "scope", {}).get("client")
+            client_ip = client[0] if client else None
         if not client_ip:
             yield
             return

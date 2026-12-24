@@ -17,6 +17,7 @@ import time
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
+from urllib.parse import urlsplit
 
 import jsonschema
 import requests
@@ -26,6 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from celery.signals import task_postrun, task_prerun, task_retry
 from django.conf import settings
+from .url_safety import check_outbound_url
 from django.core.cache import cache
 from django.db.models import Avg, Count, F, Max, Min
 from django.utils import timezone
@@ -985,11 +987,13 @@ def dispatch_webhook(self, subscription_id: int, event_id: int, replay: bool = F
                     "attempt": attempt_number,
                 },
             ):
+                check_outbound_url(webhook.target_url)
                 response = requests.post(
                     webhook.target_url,
                     data=payload_bytes,
                     headers=headers,
                     timeout=timeout_value,
+                    allow_redirects=False,
                 )
             status_code = response.status_code
             elapsed_s = time.monotonic() - _start
@@ -1323,11 +1327,13 @@ def ping_webhook(self, subscription_id: int) -> dict:
     }
 
     try:
+        check_outbound_url(webhook.target_url)
         response = requests.post(
             webhook.target_url,
             data=payload_bytes,
             headers=headers,
             timeout=webhook.timeout_seconds,
+            allow_redirects=False,
         )
         success = response.status_code == 200
         logger.info(
@@ -1381,11 +1387,13 @@ def notify_contract_pause_state(
     notified = 0
     for webhook in webhooks:
         try:
+            check_outbound_url(webhook.target_url)
             requests.post(
                 webhook.target_url,
                 data=payload_bytes,
                 headers=headers,
                 timeout=webhook.timeout_seconds,
+                allow_redirects=False,
             )
             notified += 1
         except requests.RequestException as exc:
@@ -1554,6 +1562,8 @@ def _send_escalation_message(
     payload: dict[str, Any],
 ) -> None:
     timeout = getattr(settings, "WEBHOOK_ESCALATION_TIMEOUT_SECONDS", 10)
+    if channel in ("slack", "sms", "pagerduty"):
+        check_outbound_url(target)
     if channel == "slack":
         resp = requests.post(target, json={"text": message, "payload": payload}, timeout=timeout)
     elif channel == "sms":
@@ -2334,6 +2344,26 @@ def alert_downstream_contract_change(contract_id: str, change_type: str = "modif
     return notified
 
 
+_LEDGER_RANGE_RE = re.compile(r"startLedger must be within the ledger range:\s*(\d+)\s*-\s*(\d+)")
+
+
+def _oldest_retained_ledger(exc: Exception) -> int | None:
+    """Return the lowest ledger the RPC still serves, parsed from its error."""
+    match = _LEDGER_RANGE_RE.search(str(exc))
+    return int(match.group(1)) if match else None
+
+
+_MAX_EMPTY_EVENT_PAGES = 40
+
+
+def _cursor_ledger(cursor: str | None) -> int | None:
+    """Ledger sequence encoded in a Soroban RPC event cursor (``<toid>-<n>``)."""
+    try:
+        return int(str(cursor).split("-")[0]) >> 32
+    except (TypeError, ValueError):
+        return None
+
+
 @shared_task(name="ingest.tasks.ingest_latest_events", soft_time_limit=120)
 def ingest_latest_events() -> int:
     """
@@ -2395,18 +2425,58 @@ def ingest_latest_events() -> int:
         else:
             start_ledger = int(cursor)
 
-        events_response = execute_with_circuit_breaker(
-            "horizon",
-            server.get_events,
-            start_ledger=start_ledger,
-            filters=[
-                {
-                    "type": "contract",
-                    "contractIds": contract_ids,
-                }
-            ],
-            limit=100,
-        )
+        event_filters = [{"type": "contract", "contractIds": contract_ids}]
+        try:
+            events_response = execute_with_circuit_breaker(
+                "horizon",
+                server.get_events,
+                start_ledger=start_ledger,
+                filters=event_filters,
+                limit=100,
+            )
+        except Exception as exc:
+            # A stale cursor (e.g. after downtime) falls outside the RPC's
+            # retention window. Resume from the oldest retained ledger.
+            oldest = _oldest_retained_ledger(exc)
+            if oldest is None or oldest <= start_ledger:
+                raise
+            logger.warning(
+                "Cursor %s is outside the RPC ledger range; resuming from %s",
+                start_ledger,
+                oldest,
+                extra={"start_ledger": start_ledger, "resume_ledger": oldest},
+            )
+            start_ledger = oldest
+            events_response = execute_with_circuit_breaker(
+                "horizon",
+                server.get_events,
+                start_ledger=start_ledger,
+                filters=event_filters,
+                limit=100,
+            )
+
+        # getEvents scans a bounded window of ledgers per call, so an empty page
+        # does not mean "no events": follow the RPC cursor until events turn up
+        # or the head of the chain is reached.
+        for _ in range(_MAX_EMPTY_EVENT_PAGES):
+            if events_response.events:
+                break
+            scanned_to = _cursor_ledger(getattr(events_response, "cursor", None))
+            latest = getattr(events_response, "latest_ledger", 0) or 0
+            if scanned_to is None or scanned_to >= latest:
+                break
+            events_response = execute_with_circuit_breaker(
+                "horizon",
+                server.get_events,
+                filters=event_filters,
+                cursor=events_response.cursor,
+                limit=100,
+            )
+        if not events_response.events:
+            head = getattr(events_response, "latest_ledger", 0) or 0
+            if isinstance(head, int) and head > start_ledger:
+                cursor_state.value = str(head)
+                cursor_state.save()
 
         network = _network_label()
         # Track distinct ledger sequences visited in this poll.
@@ -3404,10 +3474,12 @@ def _send_slack_alert(channel_or_url: str, payload: dict) -> None:
         f"```{json.dumps(payload['payload'], indent=2)[:800]}```"
     )
     timeout = getattr(settings, "SLACK_ALERT_TIMEOUT_SECONDS", 10)
+    check_outbound_url(channel_or_url)
     resp = requests.post(
         channel_or_url,
         json={"text": text},
         timeout=timeout,
+        allow_redirects=False,
     )
     resp.raise_for_status()
 
@@ -3434,7 +3506,8 @@ def _send_email_alert(to_addr: str, rule_name: str, payload: dict) -> None:
 
 
 def _send_webhook_alert(url: str, payload: dict) -> None:
-    resp = requests.post(url, json=payload, timeout=10)
+    check_outbound_url(url)
+    resp = requests.post(url, json=payload, timeout=10, allow_redirects=False)
     resp.raise_for_status()
 
 
@@ -3925,6 +3998,21 @@ def _check_single_contract_health(contract: TrackedContract, now=None, cutoff_1h
     health.last_checked_at = now
     health.save()
 
+    metrics = _get_metrics()
+    status_values = {
+        ContractHealthCheck.Status.HEALTHY: 0,
+        ContractHealthCheck.Status.DEGRADED: 1,
+        ContractHealthCheck.Status.FAILED: 2,
+    }
+    metrics.contract_health_status_gauge.labels(
+        contract_id=contract.contract_id
+    ).set(status_values[new_status])
+    if old_status != new_status:
+        metrics.contract_health_transitions_total.labels(
+            from_status=old_status,
+            to_status=new_status,
+        ).inc()
+
     if old_status == ContractHealthCheck.Status.HEALTHY and new_status in (
         ContractHealthCheck.Status.DEGRADED,
         ContractHealthCheck.Status.FAILED,
@@ -4148,10 +4236,45 @@ def evaluate_remediation_rules() -> dict[str, int]:
 
                     if rule.alert_target:
                         try:
-                            requests.post(rule.alert_target, json={"rule": rule.name, "contract": contract.contract_id, "snapshot": snapshot}, timeout=5)
-                        except Exception:
-                            pass
-                    alerted_count += 1
+                            target_host = urlsplit(rule.alert_target).hostname or "unknown"
+                        except ValueError:
+                            target_host = "invalid"
+                        try:
+                            check_outbound_url(rule.alert_target)
+                            response = requests.post(
+                                rule.alert_target,
+                                json={
+                                    "rule": rule.name,
+                                    "contract": contract.contract_id,
+                                    "snapshot": snapshot,
+                                },
+                                timeout=5,
+                                allow_redirects=False,
+                            )
+                            response.raise_for_status()
+                        except requests.RequestException:
+                            _get_metrics().remediation_alert_deliveries_total.labels(
+                                status="failed"
+                            ).inc()
+                            logger.warning(
+                                "Failed to deliver alert for rule '%s' (contract=%s, target_host=%s)",
+                                rule.name,
+                                contract.contract_id,
+                                target_host,
+                                exc_info=True,
+                                extra={
+                                    "rule_id": rule.id,
+                                    "contract_id": contract.contract_id,
+                                    "target_host": target_host,
+                                },
+                            )
+                        else:
+                            _get_metrics().remediation_alert_deliveries_total.labels(
+                                status="sent"
+                            ).inc()
+                            alerted_count += 1
+                    else:
+                        alerted_count += 1
 
                 if incident.status == RemediationIncident.STATUS_ALERTED and now >= incident.action_after_at:
                     if not rule.dry_run:

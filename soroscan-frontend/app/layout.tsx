@@ -7,7 +7,7 @@ import { Providers } from "./providers"
 import { SkipToContent } from "@/components/ui/SkipToContent"
 import { locales, defaultLocale } from "@/lib/locales"
 import { WebVitalsReporter } from "@/components/WebVitalsReporter"
-import CookieConsentBanner from "@/components/compliance/CookieConsentBanner"
+import { CANONICAL_SITE_URL } from "@/lib/seo"
 
 const inter = Inter({
   variable: "--font-inter",
@@ -21,7 +21,7 @@ const jetbrainsMono = JetBrains_Mono({
   display: "swap",
 })
 
-const BASE_URL = "https://soroscan.io"
+const BASE_URL = CANONICAL_SITE_URL
 
 export const viewport = {
   width: "device-width",
@@ -108,7 +108,7 @@ export default async function RootLayout({
         <WebVitalsReporter />
         <NextIntlClientProvider locale={locale} messages={messages}>
           <Providers>
-            <main id="main-content">
+            <main id="main-content" tabIndex={-1} className="focus:outline-none">
               {children}
             </main>
           </Providers>

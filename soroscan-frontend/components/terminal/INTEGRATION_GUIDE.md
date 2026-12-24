@@ -258,23 +258,13 @@ function ContractEventsTable({ contractId }: { contractId: string }) {
 
 ## Testing the Component
 
-Create a test page in your app to verify the responsive behavior:
-
-```tsx
-// app/test/responsive-table/page.tsx
-import { ResponsiveTableDemo } from "@/components/terminal/examples/ResponsiveTableDemo"
-
-export default function TestResponsiveTablePage() {
-  return <ResponsiveTableDemo />
-}
-```
-
-Then visit `/test/responsive-table` in your browser and resize the window to test the responsive behavior.
+Run Storybook (`pnpm storybook`) and open the `Terminal/ResponsiveTable` stories to verify the responsive behavior by
+resizing the browser window.
 
 ## Next Steps
 
 1. **Add to your page**: Copy the integration example above
-2. **Customize columns**: Modify the column definitions for your data
-3. **Connect to API**: Replace mock data with real API calls
-4. **Style customization**: Add custom CSS classes via `className` and `cardClassName` props
-5. **Add interactions**: Implement row click handlers, selection, or other interactive features
+1. **Customize columns**: Modify the column definitions for your data
+1. **Connect to API**: Replace mock data with real API calls
+1. **Style customization**: Add custom CSS classes via `className` and `cardClassName` props
+1. **Add interactions**: Implement row click handlers, selection, or other interactive features

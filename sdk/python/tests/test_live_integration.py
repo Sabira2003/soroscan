@@ -15,11 +15,10 @@ For CI the backend is started by the ``sdk-integration-tests`` workflow.
 Test coverage
 -------------
 - Authentication (valid key, invalid key, no key)
-- GET /contracts — pagination, filters, cache header
-- GET /contracts/:id — not found
-- GET /events — pagination, type filter, ledger range
-- WebSocket streaming — connects, receives events, closes cleanly
-- Webhooks — CRUD lifecycle
+- GET /api/ingest/contracts/ — pagination and filters
+- GET /api/ingest/contracts/<contract id>/ — detail, stats, health; not found
+- GET /api/ingest/events/ — pagination, type filter, ledger range
+- Webhooks — CRUD lifecycle (webhooks belong to a seeded contract)
 - Error types — confirm SDK raises correct subclass per HTTP code
 """
 
@@ -27,8 +26,6 @@ from __future__ import annotations
 
 import os
 import time
-import threading
-import queue
 
 import pytest
 
@@ -58,7 +55,6 @@ from soroscan.exceptions import (  # noqa: E402
     SoroScanAuthError,
     SoroScanNotFoundError,
     SoroScanValidationError,
-    SoroScanRateLimitError,
     SoroScanError,
 )
 
@@ -82,6 +78,12 @@ def unique_contract_id() -> str:
     return f"CTEST{rand}{'0' * 44}"[:56]
 
 
+#: Contract the CI workflow seeds for the integration user.
+INTEGRATION_CONTRACT_ID = os.getenv(
+    "SOROSCAN_INTEGRATION_CONTRACT_ID", "C" + "I" * 55
+)
+
+
 def unique_webhook_url() -> str:
     rand = hex(int(time.time() * 1_000_000))[2:]
     return f"https://integration-test.example.com/hook/{rand}"
@@ -97,75 +99,56 @@ def client() -> SoroScanClient:
 
 
 # ---------------------------------------------------------------------------
-# Authentication tests
+# Authentication
 # ---------------------------------------------------------------------------
 
 class TestAuthentication:
     def test_invalid_api_key_raises_authentication_error(self):
-        """HTTP 401 → SoroScanAuthenticationError (issue #1284)."""
-        bad_client = make_client(api_key="totally-invalid-key-xyz")
-        with pytest.raises(SoroScanAuthenticationError) as exc_info:
-            bad_client.get_contracts()
-        assert exc_info.value.status_code == 401
+        with pytest.raises(SoroScanAuthenticationError):
+            make_client(api_key="totally-invalid-key-xyz").get_contracts()
 
     def test_invalid_api_key_is_also_auth_error(self):
-        """Backward compat: SoroScanAuthError still catches 401."""
-        bad_client = make_client(api_key="totally-invalid-key-xyz")
+        """Callers can catch the broader SoroScanAuthError base class."""
         with pytest.raises(SoroScanAuthError):
-            bad_client.get_contracts()
+            make_client(api_key="totally-invalid-key-xyz").get_contracts()
 
-    def test_no_api_key_reaches_backend(self):
-        """An unauthenticated request should reach the backend (not be blocked by DNS)."""
-        anon_client = make_client(api_key=None)
-        try:
-            anon_client.get_events(first=1)
-        except SoroScanAuthenticationError:
-            pass  # Expected on endpoints that require auth
-        except SoroScanError:
-            pass  # Any API-level error is fine — network is working
+    def test_no_api_key_is_rejected_not_a_network_error(self):
+        with pytest.raises((SoroScanAuthenticationError, SoroScanAuthorizationError)):
+            make_client(api_key=None).get_contracts()
 
-    def test_valid_credentials_allow_events_query(self, client: SoroScanClient):
-        """A correctly authenticated request should succeed."""
-        result = client.get_events(first=1)
-        assert hasattr(result, "results") or isinstance(result, (list, dict))
+    def test_valid_credentials_allow_queries(self, client: SoroScanClient):
+        assert client.get_events(page_size=1).count >= 0
 
 
 # ---------------------------------------------------------------------------
-# Contracts (REST GET /contracts)
+# Contracts
 # ---------------------------------------------------------------------------
 
 class TestContracts:
     def test_get_contracts_returns_paginated_response(self, client: SoroScanClient):
         result = client.get_contracts(page=1, page_size=5)
-        # PaginatedResponse from the SDK
-        assert result.count >= 0
-        assert isinstance(result.results, list)
+        assert result.count >= 1
+        assert len(result.results) <= 5
+        assert INTEGRATION_CONTRACT_ID in {c.contract_id for c in result.results} or result.next
 
     def test_get_contracts_page_size_respected(self, client: SoroScanClient):
-        result = client.get_contracts(page=1, page_size=3)
-        assert len(result.results) <= 3
+        assert len(client.get_contracts(page=1, page_size=1).results) <= 1
 
     def test_get_contracts_is_active_filter(self, client: SoroScanClient):
         result = client.get_contracts(is_active=True, page_size=10)
-        for contract in result.results:
-            assert contract.is_active is True
+        assert all(c.is_active for c in result.results)
+
+    def test_get_contract_by_contract_id(self, client: SoroScanClient):
+        contract = client.get_contract(INTEGRATION_CONTRACT_ID)
+        assert contract.contract_id == INTEGRATION_CONTRACT_ID
+
+    def test_contract_stats_and_health(self, client: SoroScanClient):
+        assert client.get_contract_stats(INTEGRATION_CONTRACT_ID).contract_id == INTEGRATION_CONTRACT_ID
+        assert client.get_contract_health(INTEGRATION_CONTRACT_ID).contract_id == INTEGRATION_CONTRACT_ID
 
     def test_get_contract_not_found_raises_not_found_error(self, client: SoroScanClient):
-        """Unknown contract_id → SoroScanNotFoundError (issue #1284)."""
-        with pytest.raises(SoroScanNotFoundError) as exc_info:
+        with pytest.raises(SoroScanNotFoundError):
             client.get_contract(unique_contract_id())
-        assert exc_info.value.status_code == 404
-
-    def test_get_contracts_cache_header_present(self, client: SoroScanClient):
-        """
-        Issue #1288: The contracts endpoint should respond quickly (cached on 2nd request).
-        We only check timing as a proxy — true cache validation requires header inspection.
-        """
-        client.get_contracts(page=1, page_size=5)  # warm cache
-        t0 = time.monotonic()
-        client.get_contracts(page=1, page_size=5)  # should hit cache
-        elapsed = time.monotonic() - t0
-        assert elapsed < 5.0, "Second contracts request took too long (>5 s), cache may be cold."
 
 
 # ---------------------------------------------------------------------------
@@ -174,33 +157,26 @@ class TestContracts:
 
 class TestEvents:
     def test_get_events_returns_paginated_response(self, client: SoroScanClient):
-        result = client.get_events(first=5)
-        assert result.total_count >= 0
-        assert isinstance(result.items, list)
-        assert len(result.items) <= 5
+        result = client.get_events(page=1, page_size=5)
+        assert result.count >= 0
+        assert len(result.results) <= 5
 
     def test_get_events_event_type_filter(self, client: SoroScanClient):
-        result = client.get_events(event_type="transfer", first=5)
-        for event in result.items:
-            assert event.type == "transfer"
+        result = client.get_events(event_type="transfer", page_size=5)
+        assert all(e.event_type == "transfer" for e in result.results)
 
     def test_get_events_nonexistent_contract_returns_empty(self, client: SoroScanClient):
-        result = client.get_events(contract_id=unique_contract_id(), first=5)
-        assert result.items == []
+        result = client.get_events(contract_id=unique_contract_id(), page_size=5)
+        assert result.count == 0
+        assert result.results == []
 
     def test_get_events_ledger_range_filter(self, client: SoroScanClient):
-        result = client.get_events(start_ledger=1, end_ledger=9_999_999, first=5)
-        for event in result.items:
-            assert 1 <= event.ledger <= 9_999_999
+        result = client.get_events(ledger_min=1, ledger_max=9_999_999, page_size=5)
+        assert all(1 <= e.ledger <= 9_999_999 for e in result.results)
 
-    def test_get_events_cursor_pagination(self, client: SoroScanClient):
-        """Two pages with cursor-based pagination should not overlap."""
-        page1 = client.get_events(first=3)
-        if page1.page_info.has_next_page and page1.page_info.end_cursor:
-            page2 = client.get_events(first=3, after=page1.page_info.end_cursor)
-            ids1 = {e.id for e in page1.items}
-            ids2 = {e.id for e in page2.items}
-            assert ids1.isdisjoint(ids2), "Pages should not contain overlapping event IDs"
+    def test_get_events_by_contracts(self, client: SoroScanClient):
+        result = client.get_events_by_contracts([INTEGRATION_CONTRACT_ID], page_size=5)
+        assert result.count >= 0
 
 
 # ---------------------------------------------------------------------------
@@ -209,27 +185,23 @@ class TestEvents:
 
 class TestWebhooks:
     def test_webhook_crud_lifecycle(self, client: SoroScanClient):
-        """Create → get → update → delete a webhook subscription."""
+        contract = client.get_contract(INTEGRATION_CONTRACT_ID)
         url = unique_webhook_url()
-        webhook = client.subscribe_webhook(url=url, event_types=["transfer"])
+        webhook = client.create_webhook(
+            contract_id=contract.id, target_url=url, event_type="transfer"
+        )
         try:
-            assert webhook.url == url
-            assert "transfer" in webhook.event_types
+            assert webhook.target_url == url
+            assert client.get_webhook(webhook.id).id == webhook.id
+            assert webhook.id in {w.id for w in client.get_webhooks().results}
 
-            # Retrieve it
-            fetched = client.get_webhook(webhook.id)
-            assert fetched.id == webhook.id
-
-            # Update it
-            updated = client.update_webhook(webhook.id, event_types=["transfer", "mint"])
-            assert "mint" in updated.event_types or "transfer" in updated.event_types
-
+            updated = client.update_webhook(webhook.id, is_active=False)
+            assert updated.is_active is False
         finally:
-            # Always clean up even if assertions fail
-            try:
-                client.delete_webhook(webhook.id)
-            except SoroScanError:
-                pass  # Already gone is fine
+            client.delete_webhook(webhook.id)
+
+        with pytest.raises(SoroScanNotFoundError):
+            client.get_webhook(webhook.id)
 
     def test_delete_nonexistent_webhook_raises_not_found(self, client: SoroScanClient):
         with pytest.raises(SoroScanNotFoundError):
